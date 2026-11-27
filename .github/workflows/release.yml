@@ -13,6 +13,9 @@ jobs:
           - os: ubuntu-latest
             platform: Linux-x64
             fx: linux
+          - os: ubuntu-24.04-arm
+            platform: Linux-arm64
+            fx: linux-aarch64
           - os: windows-latest
             platform: Windows-x64
             fx: win
@@ -38,6 +41,12 @@ jobs:
       - name: Build
         shell: bash
         run: |
+          if [[ "${{ matrix.fx }}" == linux-aarch64 ]]; then
+            mkdir -p lib/javafx/linux-aarch64
+            for module in base graphics controls fxml; do
+              curl -fL "https://repo.maven.apache.org/maven2/org/openjfx/javafx-$module/21.0.7/javafx-$module-21.0.7-linux-aarch64.jar" -o "lib/javafx/linux-aarch64/javafx-$module-21.0.7-linux-aarch64.jar"
+            done
+          fi
           if [[ "$RUNNER_OS" == Windows ]]; then
             cmd //c build.bat
           else
@@ -61,12 +70,31 @@ jobs:
             chmod +x Collective/start.sh Collective/start.command
             tar czf Collective-${{ matrix.platform }}.tar.gz Collective
           fi
+      - name: Linux distribution packages
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y rpm ruby ruby-dev build-essential
+          sudo gem install fpm --no-document
+          arch=$(dpkg --print-architecture)
+          mkdir -p build/root/opt/collective-loader build/root/usr/bin build/root/usr/share/applications build/root/usr/share/icons/hicolor/256x256/apps
+          cp -R build/Collective/. build/root/opt/collective-loader/
+          printf '#!/bin/sh\nexec /opt/collective-loader/start.sh "$@"\n' > build/root/usr/bin/collective-loader
+          chmod 755 build/root/usr/bin/collective-loader
+          cp ui/icon.png build/root/usr/share/icons/hicolor/256x256/apps/collective-loader.png
+          printf '[Desktop Entry]\nType=Application\nName=Collective Loader\nExec=collective-loader\nIcon=collective-loader\nTerminal=false\nCategories=Game;\n' > build/root/usr/share/applications/collective-loader.desktop
+          fpm -s dir -t deb -n collective-loader -v 1.0.1 -a "$arch" --description 'Collective Client loader' --maintainer sql2b2t --depends java21-runtime -C build/root -p build/Collective-${{ matrix.platform }}.deb .
+          rpmarch=x86_64; [[ "$arch" == arm64 ]] && rpmarch=aarch64
+          fpm -s dir -t rpm -n collective-loader -v 1.0.1 -a "$rpmarch" --description 'Collective Client loader' --maintainer sql2b2t --depends 'java >= 21' -C build/root -p build/Collective-${{ matrix.platform }}.rpm .
       - uses: actions/upload-artifact@v4
         with:
           name: Collective-${{ matrix.platform }}
           path: |
             build/*.zip
             build/*.tar.gz
+            build/*.deb
+            build/*.rpm
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
