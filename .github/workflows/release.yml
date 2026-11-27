@@ -44,7 +44,7 @@ jobs:
           if [[ "${{ matrix.fx }}" == linux-aarch64 ]]; then
             mkdir -p lib/javafx/linux-aarch64
             for module in base graphics controls fxml; do
-              curl -fL "https://repo.maven.apache.org/maven2/org/openjfx/javafx-$module/21.0.7/javafx-$module-21.0.7-linux-aarch64.jar" -o "lib/javafx/linux-aarch64/javafx-$module-21.0.7-linux-aarch64.jar"
+              curl -fL "https://repo.maven.apache.org/maven2/org/openjfx/javafx-$module/25/javafx-$module-25-linux-aarch64.jar" -o "lib/javafx/linux-aarch64/javafx-$module-21.0.7-linux-aarch64.jar"
             done
           fi
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -84,9 +84,9 @@ jobs:
           chmod 755 build/root/usr/bin/collective-loader
           cp ui/icon.png build/root/usr/share/icons/hicolor/256x256/apps/collective-loader.png
           printf '[Desktop Entry]\nType=Application\nName=Collective Loader\nExec=collective-loader\nIcon=collective-loader\nTerminal=false\nCategories=Game;\n' > build/root/usr/share/applications/collective-loader.desktop
-          fpm -s dir -t deb -n collective-loader -v 1.0.1 -a "$arch" --description 'Collective Client loader' --maintainer sql2b2t --depends java21-runtime -C build/root -p build/Collective-${{ matrix.platform }}.deb .
+          fpm -s dir -t deb -n collective-loader -v 1.0.1 -a "$arch" --description 'Collective Client loader' --maintainer sql2b2t --depends java25-runtime -C build/root -p build/Collective-${{ matrix.platform }}.deb .
           rpmarch=x86_64; [[ "$arch" == arm64 ]] && rpmarch=aarch64
-          fpm -s dir -t rpm -n collective-loader -v 1.0.1 -a "$rpmarch" --description 'Collective Client loader' --maintainer sql2b2t --depends 'java >= 21' -C build/root -p build/Collective-${{ matrix.platform }}.rpm .
+          fpm -s dir -t rpm -n collective-loader -v 1.0.1 -a "$rpmarch" --description 'Collective Client loader' --maintainer sql2b2t --depends 'java >= 25' -C build/root -p build/Collective-${{ matrix.platform }}.rpm .
       - uses: actions/upload-artifact@v4
         with:
           name: Collective-${{ matrix.platform }}
