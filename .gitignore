@@ -1,0 +1,4 @@
+launcher*.jar
+*.log
+.DS_Store
+build/

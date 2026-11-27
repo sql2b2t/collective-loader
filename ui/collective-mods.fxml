@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+<VBox xmlns:fx="http://javafx.com/fxml/1" fx:controller="CollectiveController" prefWidth="420" prefHeight="530" spacing="0" stylesheets="@styles.css" styleClass="app-shell">
+ <HBox alignment="CENTER_RIGHT" styleClass="titlebar" spacing="4"><Button text="—" onAction="#onDisposeButtonClick" styleClass="window-button"/><Button text="×" onAction="#onExitButtonClick" styleClass="window-button"/></HBox>
+ <VBox alignment="CENTER" spacing="4" styleClass="mods-hero"><Label text="COLLECTIVE" styleClass="brand"/><Label text="Каталог Modrinth" styleClass="subtitle"/></VBox>
+ <HBox alignment="CENTER" spacing="3" styleClass="navigation"><Button fx:id="installTab" text="Установка" styleClass="nav-button"/><Button fx:id="modsTab" text="Mods" styleClass="nav-selected"/><Button fx:id="settingsTab" text="Настройки" styleClass="nav-button"/></HBox>
+ <VBox spacing="10" styleClass="content" VBox.vgrow="ALWAYS"><Label text="Версия Minecraft" styleClass="field-label"/><ComboBox fx:id="modVersion" maxWidth="Infinity" styleClass="md-input"/><HBox spacing="7"><TextField fx:id="modQuery" promptText="Поиск на Modrinth" onAction="#searchMods" HBox.hgrow="ALWAYS" styleClass="md-input"/><Button text="Найти" onAction="#searchMods" styleClass="tonal-button"/></HBox><ListView fx:id="modResults" prefHeight="170" VBox.vgrow="ALWAYS" styleClass="mod-list"/><HBox spacing="8"><Button fx:id="modInstall" text="Установить мод" onAction="#installMod" disable="true" maxWidth="Infinity" HBox.hgrow="ALWAYS" styleClass="primary-button"/><Button fx:id="modMore" text="Ещё" onAction="#moreMods" disable="true" styleClass="tonal-button"/></HBox></VBox>
+ <VBox styleClass="status-bar" spacing="5"><Label fx:id="welcomer" text="Готово" styleClass="status"/><ProgressBar fx:id="progressBar" maxWidth="Infinity" prefWidth="380" progress="0"/></VBox>
+</VBox>

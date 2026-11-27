@@ -1,0 +1,77 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: Linux-x64
+            fx: linux
+          - os: windows-latest
+            platform: Windows-x64
+            fx: win
+          - os: macos-15-intel
+            platform: macOS-x64
+            fx: mac
+          - os: macos-latest
+            platform: macOS-arm64
+            fx: mac-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install Kotlin
+        shell: bash
+        run: |
+          curl -fL https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip -o "$RUNNER_TEMP/kotlin.zip"
+          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP/kotlin"
+          echo "$RUNNER_TEMP/kotlin/kotlinc/bin" >> "$GITHUB_PATH"
+      - name: Build
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cmd //c build.bat
+          else
+            cp_compile=$(printf '%s:' lib/javafx/${{ matrix.fx }}/*.jar)
+            kotlinc src/*.kt -cp "${cp_compile}lib/gson-2.13.1.jar" -include-runtime -d launcher.jar
+            java -cp "launcher.jar:lib/gson-2.13.1.jar:lib/javafx/${{ matrix.fx }}/*" MainKt --self-test
+          fi
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p build/Collective/lib/javafx
+          cp launcher.jar README.md start.* build/Collective/
+          cp -R ui client-jars lib/imageio build/Collective/
+          mv build/Collective/imageio build/Collective/lib/
+          cp lib/gson-2.13.1.jar build/Collective/lib/
+          cp -R lib/javafx/${{ matrix.fx }} build/Collective/lib/javafx/
+          cd build
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            7z a Collective-${{ matrix.platform }}.zip Collective
+          else
+            chmod +x Collective/start.sh Collective/start.command
+            tar czf Collective-${{ matrix.platform }}.tar.gz Collective
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Collective-${{ matrix.platform }}
+          path: |
+            build/*.zip
+            build/*.tar.gz
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes 'Collective Loader: Windows, Linux, macOS.' || true
+          gh release upload "$GITHUB_REF_NAME" build/Collective-${{ matrix.platform }}.* --clobber
