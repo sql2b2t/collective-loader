@@ -1,4 +1,4 @@
-use crate::config::{managed_files, managed_ids, replace_file_atomic, Target};
+use crate::config::{default_root_dir, managed_files, managed_ids, replace_file_atomic, Target};
 use crate::java::java_major;
 use crate::lock::{with_install_lock_async, RunningGameGuard};
 use futures::stream::{self, StreamExt};
@@ -152,6 +152,277 @@ pub fn os_version() -> &'static str {
             String::new()
         })
         .as_str()
+}
+
+const CLIENT_RELEASE_API: &str =
+    "https://api.github.com/repos/sql2b2t/collective-client/releases/latest";
+const CLIENT_RELEASE_WEB: &str = "https://github.com/sql2b2t/collective-client/releases/latest";
+const CLIENT_RELEASE_DL: &str = "https://github.com/sql2b2t/collective-client/releases/download";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseClientAsset {
+    pub tag: String,
+    pub name: String,
+    pub url: String,
+    pub sha256: String,
+}
+
+pub fn match_client_asset_name(name: &str, mc: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let mc_lower = mc.to_ascii_lowercase();
+    lower.starts_with("collective-")
+        && (lower.ends_with(&format!("-mc{mc_lower}.jar"))
+            || lower == format!("collective-{mc_lower}.jar"))
+}
+
+pub fn parse_sha256_sums(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let name = raw_name.trim_start_matches('*');
+            if !name.is_empty() {
+                map.insert(name.to_string(), hash.to_ascii_lowercase());
+            }
+        }
+    }
+    map
+}
+
+pub fn select_release_asset_from_json(
+    release: &Value,
+    mc: &str,
+) -> Result<(ReleaseClientAsset, Option<String>), String> {
+    let tag = release["tag_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "В ответе GitHub отсутствует tag_name".to_string())?
+        .to_string();
+    let assets = release["assets"]
+        .as_array()
+        .ok_or_else(|| format!("В релизе {tag} нет файлов"))?;
+
+    let mut sums_url: Option<String> = None;
+    let mut matched: Option<(String, String, String)> = None;
+
+    for asset in assets {
+        let Some(name) = asset["name"].as_str() else {
+            continue;
+        };
+        let Some(url) = asset["browser_download_url"].as_str() else {
+            continue;
+        };
+        if !url.starts_with("https://") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("SHA256SUMS.txt") {
+            sums_url = Some(url.to_string());
+        } else if matched.is_none() && match_client_asset_name(name, mc) {
+            let digest = asset["digest"]
+                .as_str()
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|h| h.to_ascii_lowercase())
+                .unwrap_or_default();
+            matched = Some((name.to_string(), url.to_string(), digest));
+        }
+    }
+
+    let (name, url, sha256) = matched.ok_or_else(|| {
+        format!("В релизе collective-client {tag} не найден JAR для Minecraft {mc}")
+    })?;
+    Ok((
+        ReleaseClientAsset {
+            tag,
+            name,
+            url,
+            sha256,
+        },
+        sums_url,
+    ))
+}
+
+async fn fetch_latest_via_web_redirect(
+    http: &Client,
+    mc: &str,
+) -> Result<ReleaseClientAsset, String> {
+    let resp = http
+        .get(CLIENT_RELEASE_WEB)
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка запроса последнего релиза GitHub: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub вернул HTTP {} для последнего релиза",
+            resp.status().as_u16()
+        ));
+    }
+    let final_url = resp.url().path().to_string();
+    let tag = final_url
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "latest")
+        .ok_or_else(|| "Не удалось определить тег последнего релиза GitHub".to_string())?
+        .to_string();
+
+    let sums_url = format!("{CLIENT_RELEASE_DL}/{tag}/SHA256SUMS.txt");
+    if let Ok(sums_resp) = http.get(&sums_url).send().await {
+        if sums_resp.status().is_success() {
+            if let Ok(text) = sums_resp.text().await {
+                let sums = parse_sha256_sums(&text);
+                if let Some((name, sha256)) = sums
+                    .into_iter()
+                    .find(|(n, _)| match_client_asset_name(n, mc))
+                {
+                    return Ok(ReleaseClientAsset {
+                        url: format!("{CLIENT_RELEASE_DL}/{tag}/{name}"),
+                        tag,
+                        name,
+                        sha256,
+                    });
+                }
+            }
+        }
+    }
+
+    let ver = tag.strip_prefix('v').unwrap_or(&tag);
+    let name = format!("collective-{ver}-mc{mc}.jar");
+    Ok(ReleaseClientAsset {
+        url: format!("{CLIENT_RELEASE_DL}/{tag}/{name}"),
+        tag,
+        name,
+        sha256: String::new(),
+    })
+}
+
+async fn fetch_latest_client_asset(http: &Client, mc: &str) -> Result<ReleaseClientAsset, String> {
+    let api_res = http
+        .get(CLIENT_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await;
+
+    if let Ok(resp) = api_res {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<Value>().await {
+                let (mut asset, sums_url) = select_release_asset_from_json(&json, mc)?;
+                if let Some(s_url) = sums_url {
+                    if let Ok(sums_resp) = http.get(&s_url).send().await {
+                        if sums_resp.status().is_success() {
+                            if let Ok(text) = sums_resp.text().await {
+                                if let Some(hash) = parse_sha256_sums(&text).get(&asset.name) {
+                                    asset.sha256 = hash.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(asset);
+            }
+        }
+    }
+
+    fetch_latest_via_web_redirect(http, mc).await
+}
+
+fn read_tag_marker(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_tag_marker(path: &Path, tag: &str) {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".tmp-tag.{}.{seq}", std::process::id()));
+    if fs::write(&tmp, tag).is_ok() {
+        let _ = replace_file_atomic(&tmp, path);
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+pub async fn ensure_client_jar<F>(mc: &str, mut report: F) -> Result<PathBuf, String>
+where
+    F: FnMut(&str) + Send,
+{
+    if let Ok(dir) = std::env::var("COLLECTIVE_CLIENT_JARS") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed).join(format!("collective-{mc}.jar"));
+            validate_client_jar(&p, mc)?;
+            return Ok(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+
+    let cache_dir = default_root_dir().join("client-jars");
+    let dest = cache_dir.join(format!("collective-{mc}.jar"));
+    let tag_marker = cache_dir.join(format!("collective-{mc}.tag"));
+
+    report(&format!("Проверка версии Collective {mc}…"));
+
+    let meta_http = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(20))
+        .user_agent("CollectiveRustLauncher/1.1.0")
+        .build()
+        .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
+
+    match fetch_latest_client_asset(&meta_http, mc).await {
+        Ok(asset) => {
+            let dl_http = Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(600))
+                .user_agent("CollectiveRustLauncher/1.1.0")
+                .build()
+                .map_err(|e| format!("Ошибка HTTP-клиента загрузки: {e}"))?;
+
+            with_install_lock_async(&cache_dir, || async {
+                let up_to_date = if !asset.sha256.is_empty() {
+                    verify_file_hashes(&dest, "", &asset.sha256).unwrap_or(false)
+                        && validate_client_jar(&dest, mc).is_ok()
+                } else {
+                    read_tag_marker(&tag_marker).as_deref() == Some(asset.tag.as_str())
+                        && validate_client_jar(&dest, mc).is_ok()
+                };
+                if up_to_date {
+                    return Ok(dest.clone());
+                }
+
+                report(&format!("Скачивание {} ({})…", asset.name, asset.tag));
+                fetch_file(&dl_http, &asset.url, &dest, "", &asset.sha256).await?;
+                if let Err(e) = validate_client_jar(&dest, mc) {
+                    let _ = fs::remove_file(&dest);
+                    return Err(e);
+                }
+                write_tag_marker(&tag_marker, &asset.tag);
+                Ok(dest.clone())
+            })
+            .await
+        }
+        Err(net_err) => {
+            if validate_client_jar(&dest, mc).is_ok() {
+                report("GitHub недоступен, использую кэш клиента");
+                return Ok(dest);
+            }
+            if let Ok(local) = resolve_client_jar(mc) {
+                if validate_client_jar(&local, mc).is_ok() {
+                    return Ok(local);
+                }
+            }
+            Err(format!(
+                "Не удалось скачать клиент {mc} с GitHub: {net_err}"
+            ))
+        }
+    }
 }
 
 pub fn resolve_client_jar(mc: &str) -> Result<PathBuf, String> {
@@ -484,9 +755,19 @@ pub fn validate_client_jar(src: &Path, mc: &str) -> Result<(), String> {
     if meta["id"].as_str() != Some("collective") {
         return Err("Выбран не Collective Client".to_string());
     }
-    let dep = meta["depends"]["minecraft"].as_str().unwrap_or("");
-    if dep != mc && dep != format!(">={mc}") {
-        return Err(format!("JAR для Minecraft {dep}, требуется {mc}"));
+    let dep_val = &meta["depends"]["minecraft"];
+    let dep_matches = match dep_val {
+        Value::String(dep) => {
+            dep == mc
+                || dep == &format!(">={mc}")
+                || dep == &format!("~{mc}")
+                || dep == &format!("={mc}")
+        }
+        Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(mc)),
+        _ => false,
+    };
+    if !dep_matches {
+        return Err(format!("JAR для Minecraft {dep_val}, требуется {mc}"));
     }
     Ok(())
 }

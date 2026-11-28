@@ -68,14 +68,16 @@ fn main() {
             let root = PathBuf::from(&args[3]);
             let user = &args[4];
             let java_path = PathBuf::from(&args[5]);
-            let client = match launcher::resolve_client_jar(target.mc) {
+            let rt = tokio::runtime::Runtime::new().expect("tokio");
+            let client = match rt.block_on(launcher::ensure_client_jar(target.mc, |msg| {
+                println!("{msg}")
+            })) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("{e}");
                     std::process::exit(1);
                 }
             };
-            let rt = tokio::runtime::Runtime::new().expect("tokio");
             let cfg = launcher::LaunchConfig {
                 target,
                 root: &root,
@@ -544,10 +546,78 @@ mod tests {
 
     #[test]
     fn test_resolve_client_jar_and_early_validation() {
-        let resolved = launcher::resolve_client_jar("1.21.11").unwrap();
-        assert!(resolved.is_file());
-        launcher::validate_client_jar(&resolved, "1.21.11").unwrap();
-        assert!(launcher::validate_client_jar(&resolved, "1.21.4").is_err());
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let root = env::temp_dir().join(format!("collective-jar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let jar_path = root.join("collective-1.21.11.jar");
+        {
+            let file = std::fs::File::create(&jar_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"id":"collective","depends":{"minecraft":"1.21.11"}}"#)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+
+        launcher::validate_client_jar(&jar_path, "1.21.11").unwrap();
+        assert!(launcher::validate_client_jar(&jar_path, "1.21.4").is_err());
+
+        assert!(launcher::match_client_asset_name(
+            "collective-1.1.9-mc1.21.4.jar",
+            "1.21.4"
+        ));
+        assert!(!launcher::match_client_asset_name(
+            "collective-1.1.9-mc1.21.11.jar",
+            "1.21.4"
+        ));
+        assert!(launcher::match_client_asset_name(
+            "collective-1.1.9-mc26.2.jar",
+            "26.2"
+        ));
+
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sums = launcher::parse_sha256_sums(&format!(
+            "{sha_a}  collective-1.1.9-mc1.21.4.jar\n{sha_b} *collective-1.1.9-mc26.2.jar\n"
+        ));
+        assert_eq!(
+            sums.get("collective-1.1.9-mc1.21.4.jar")
+                .map(String::as_str),
+            Some(sha_a.as_str())
+        );
+        assert_eq!(
+            sums.get("collective-1.1.9-mc26.2.jar").map(String::as_str),
+            Some(sha_b.as_str())
+        );
+
+        let release = json!({
+            "tag_name": "v1.1.9",
+            "assets": [
+                {
+                    "name": "collective-1.1.9-mc1.21.11.jar",
+                    "browser_download_url": "https://github.com/sql2b2t/collective-client/releases/download/v1.1.9/collective-1.1.9-mc1.21.11.jar"
+                },
+                {
+                    "name": "collective-1.1.9-mc1.21.4.jar",
+                    "browser_download_url": "https://github.com/sql2b2t/collective-client/releases/download/v1.1.9/collective-1.1.9-mc1.21.4.jar"
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/sql2b2t/collective-client/releases/download/v1.1.9/SHA256SUMS.txt"
+                }
+            ]
+        });
+        let (sel, sums_url) = launcher::select_release_asset_from_json(&release, "1.21.4").unwrap();
+        assert_eq!(sel.tag, "v1.1.9");
+        assert_eq!(sel.name, "collective-1.1.9-mc1.21.4.jar");
+        assert!(sums_url.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

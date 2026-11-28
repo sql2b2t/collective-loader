@@ -488,17 +488,6 @@ impl CollectiveApp {
             self.error_modal = Some("Укажи каталог установки.".to_string());
             return;
         }
-        let client_jar = match launcher::resolve_client_jar(target.mc) {
-            Ok(p) => p,
-            Err(e) => {
-                self.error_modal = Some(e);
-                return;
-            }
-        };
-        if let Err(e) = launcher::validate_client_jar(&client_jar, target.mc) {
-            self.error_modal = Some(e);
-            return;
-        }
 
         let root = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
         let root_abs = if root.is_absolute() {
@@ -526,6 +515,21 @@ impl CollectiveApp {
         self.status = format!("Подготовка Minecraft {}", target.mc);
 
         self.rt.spawn(async move {
+            let tx_client = tx.clone();
+            let client_jar = match launcher::ensure_client_jar(target.mc, move |msg| {
+                tx_client.send(UiEvent::Status(msg.to_string()));
+            })
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tx.send(UiEvent::Status("Ошибка загрузки клиента".to_string()));
+                    tx.send(UiEvent::Error(e));
+                    tx.send(UiEvent::GameBusyDone);
+                    return;
+                }
+            };
+
             tx.send(UiEvent::Status(format!("Поиск Java {}…", target.java)));
             let java_res = if custom_mode {
                 java::custom(target.java, &preferred_java)

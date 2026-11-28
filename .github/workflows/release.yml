@@ -40,7 +40,6 @@ jobs:
         run: |
           mkdir -p build/Collective
           cp README.md README.txt build/Collective/
-          cp -R client-jars build/Collective/
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp target/release/collective-launcher.exe start.bat build/Collective/
             (cd build && 7z a Collective-${{ matrix.platform }}.zip Collective)
