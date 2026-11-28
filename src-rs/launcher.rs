@@ -775,10 +775,22 @@ pub fn validate_client_jar(src: &Path, mc: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_client(src: &Path, dest: &Path, mc: &str) -> Result<(), String> {
+fn copy_client(src: &Path, dest: &Path, mc: &str, already_running: bool) -> Result<(), String> {
     validate_client_jar(src, mc)?;
-    fs::copy(src, dest).map_err(|e| format!("Не удалось скопировать клиент: {e}"))?;
-    Ok(())
+    if dest.is_file() {
+        if let (Ok(h1), Ok(h2)) = (hash_file(src, true), hash_file(dest, true)) {
+            if h1 == h2 {
+                return Ok(());
+            }
+        }
+    }
+    match fs::copy(src, dest) {
+        Ok(_) => Ok(()),
+        Err(_) if already_running && dest.is_file() && validate_client_jar(dest, mc).is_ok() => {
+            Ok(())
+        }
+        Err(e) => Err(format!("Не удалось скопировать клиент: {e}")),
+    }
 }
 
 fn collect_args(arr: Option<&Vec<Value>>, sys_ver: &str, sys_os: &str) -> Vec<String> {
@@ -853,19 +865,22 @@ where
     let log_path = game_dir.join("game.log");
 
     // Hold install lock across all filesystem/download modifications up to spawning Java.
-    // RunningGameGuard ensures we don't overwrite files of an already-running instance for this MC version.
+    // RunningGameGuard acquires a shared lock so multiple Minecraft windows can run concurrently
+    // while avoiding overwriting in-use natives/JARs when another window of `mc` is active.
     let (mut child, arg_file, running_guard) = with_install_lock_async(root, || async {
-        let running_guard = RunningGameGuard::try_acquire(root, target.mc)?;
+        let (running_guard, already_running) = RunningGameGuard::acquire_shared(root, target.mc)?;
 
         fs::create_dir_all(&mods_dir)
             .map_err(|e| format!("Не удалось создать папку модов: {e}"))?;
-        if let Ok(entries) = fs::read_dir(&game_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() {
-                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                        if name.starts_with("launch-") && name.ends_with(".args") {
-                            let _ = fs::remove_file(&p);
+        if !already_running {
+            if let Ok(entries) = fs::read_dir(&game_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                            if name.starts_with("launch-") && name.ends_with(".args") {
+                                let _ = fs::remove_file(&p);
+                            }
                         }
                     }
                 }
@@ -1042,6 +1057,9 @@ where
                         continue;
                     }
                     let out_path = safe_path(&natives_dir, &ename)?;
+                    if already_running && out_path.exists() {
+                        continue;
+                    }
                     if let Some(parent) = out_path.parent() {
                         fs::create_dir_all(parent)
                             .map_err(|e| format!("Ошибка создания папки natives: {e}"))?;
@@ -1125,7 +1143,12 @@ where
             target.bar_hash,
         )
         .await?;
-        copy_client(client_jar, &mods_dir.join("collective.jar"), target.mc)?;
+        copy_client(
+            client_jar,
+            &mods_dir.join("collective.jar"),
+            target.mc,
+            already_running,
+        )?;
 
         let computed_uuid = java_name_uuid(&format!("OfflinePlayer:{user}"));
 
@@ -1213,7 +1236,8 @@ where
         }
 
         log(&format!("Запуск Minecraft; журнал: {}", log_path.display()));
-        let arg_file = game_dir.join(format!("launch-{}.args", std::process::id()));
+        let arg_seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let arg_file = game_dir.join(format!("launch-{}-{arg_seq}.args", std::process::id()));
         let mut file = {
             let mut opts = OpenOptions::new();
             opts.create(true).write(true).truncate(true);

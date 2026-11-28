@@ -115,28 +115,47 @@ where
     result
 }
 
-/// Non-blocking guard indicating that Minecraft `mc` is currently running in `root`.
+/// Shared guard indicating that one or more Minecraft `mc` instances are running in `root`.
 pub struct RunningGameGuard {
     file: Option<File>,
 }
 
 impl RunningGameGuard {
-    pub fn try_acquire(root: &Path, mc: &str) -> Result<Self, String> {
+    /// Acquires a shared running-game lock (allowing multiple concurrent Minecraft windows)
+    /// and reports whether another instance of `mc` is already running.
+    pub fn acquire_shared(root: &Path, mc: &str) -> Result<(Self, bool), String> {
+        let (canonical, _) = lock_key(root)?;
+        let lock_path = canonical.join(format!(".collective-running-{mc}.lock"));
+        let probe = open_lock_file(&lock_path)?;
+        let already_running = if probe.try_lock_exclusive().is_ok() {
+            let _ = probe.unlock();
+            false
+        } else {
+            true
+        };
+        drop(probe);
+
+        let file = open_lock_file(&lock_path)?;
+        file.lock_shared().map_err(|e| {
+            format!(
+                "Не удалось зарегистрировать запуск Minecraft {mc} в {}: {e}",
+                canonical.display()
+            )
+        })?;
+        Ok((Self { file: Some(file) }, already_running))
+    }
+
+    pub fn ensure_not_running(root: &Path, mc: &str) -> Result<(), String> {
         let (canonical, _) = lock_key(root)?;
         let lock_path = canonical.join(format!(".collective-running-{mc}.lock"));
         let file = open_lock_file(&lock_path)?;
         if file.try_lock_exclusive().is_err() {
             return Err(format!(
-                "Minecraft {mc} уже запущен в каталоге {}. Закрой игру перед изменением или повторным запуском.",
+                "Minecraft {mc} уже запущен в каталоге {}. Закрой игру перед изменением модов.",
                 canonical.display()
             ));
         }
-        Ok(Self { file: Some(file) })
-    }
-
-    pub fn ensure_not_running(root: &Path, mc: &str) -> Result<(), String> {
-        let guard = Self::try_acquire(root, mc)?;
-        drop(guard);
+        let _ = file.unlock();
         Ok(())
     }
 }

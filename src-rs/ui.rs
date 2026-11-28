@@ -14,6 +14,7 @@ use eframe::egui::{
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,8 +45,9 @@ enum ModsSubTab {
 
 enum UiEvent {
     Status(String),
-    Error(String),
-    GameBusyDone,
+    GameSpawned,
+    GameSetupFailed(String),
+    GameExited(Result<(), String>),
     ModsSearchOk {
         generation: u64,
         append: bool,
@@ -217,7 +219,8 @@ struct CollectiveApp {
     theme_name: String,
 
     tab: Tab,
-    busy: bool,
+    prep_tasks: usize,
+    running_games: usize,
     status: String,
     mods_status: String,
     error_modal: Option<String>,
@@ -337,7 +340,8 @@ impl CollectiveApp {
             palette,
             theme_name,
             tab: initial_tab,
-            busy: false,
+            prep_tasks: 0,
+            running_games: 0,
             status: init_status,
             mods_status: "Готово".to_string(),
             error_modal: init_error,
@@ -415,8 +419,39 @@ impl CollectiveApp {
                         self.mods_status = s;
                     }
                 }
-                UiEvent::Error(e) => self.error_modal = Some(e),
-                UiEvent::GameBusyDone => self.busy = false,
+                UiEvent::GameSpawned => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    self.running_games += 1;
+                    if self.prep_tasks == 0 {
+                        self.status = if self.running_games > 1 {
+                            format!("Запущено окон Minecraft: {}", self.running_games)
+                        } else {
+                            "Minecraft запущен".to_string()
+                        };
+                    }
+                }
+                UiEvent::GameSetupFailed(e) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    if self.prep_tasks == 0 && self.running_games == 0 {
+                        self.status = "Ошибка запуска".to_string();
+                    }
+                    self.error_modal = Some(e);
+                }
+                UiEvent::GameExited(res) => {
+                    self.running_games = self.running_games.saturating_sub(1);
+                    if let Err(e) = res {
+                        if self.prep_tasks == 0 && self.running_games == 0 {
+                            self.status = "Ошибка запуска".to_string();
+                        }
+                        self.error_modal = Some(e);
+                    } else if self.prep_tasks == 0 && self.running_games > 0 {
+                        self.status = if self.running_games > 1 {
+                            format!("Запущено окон Minecraft: {}", self.running_games)
+                        } else {
+                            "Minecraft запущен".to_string()
+                        };
+                    }
+                }
                 UiEvent::ModsSearchOk {
                     generation,
                     append,
@@ -450,7 +485,7 @@ impl CollectiveApp {
                     }
                 }
                 UiEvent::ModInstallDone(res) => {
-                    self.busy = false;
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
                     self.refresh_installed_mods();
                     if let Err(e) = res {
                         self.status = "Ошибка установки".to_string();
@@ -477,9 +512,6 @@ impl CollectiveApp {
     }
 
     fn start_install(&mut self) {
-        if self.busy {
-            return;
-        }
         let Some(target) = find_target(&self.selected_mc) else {
             return;
         };
@@ -511,7 +543,7 @@ impl CollectiveApp {
         let ram_mb = self.ram_mb;
         let tx = self.tx.clone();
 
-        self.busy = true;
+        self.prep_tasks += 1;
         self.status = format!("Подготовка Minecraft {}", target.mc);
 
         self.rt.spawn(async move {
@@ -523,9 +555,7 @@ impl CollectiveApp {
             {
                 Ok(p) => p,
                 Err(e) => {
-                    tx.send(UiEvent::Status("Ошибка загрузки клиента".to_string()));
-                    tx.send(UiEvent::Error(e));
-                    tx.send(UiEvent::GameBusyDone);
+                    tx.send(UiEvent::GameSetupFailed(e));
                     return;
                 }
             };
@@ -543,9 +573,7 @@ impl CollectiveApp {
             let java_bin = match java_res {
                 Ok(p) => p,
                 Err(e) => {
-                    tx.send(UiEvent::Status("Ошибка запуска".to_string()));
-                    tx.send(UiEvent::Error(e));
-                    tx.send(UiEvent::GameBusyDone);
+                    tx.send(UiEvent::GameSetupFailed(e));
                     return;
                 }
             };
@@ -553,6 +581,8 @@ impl CollectiveApp {
 
             let tx_log = tx.clone();
             let tx_started = tx.clone();
+            let spawned = Arc::new(AtomicBool::new(false));
+            let spawned_cb = spawned.clone();
             let cfg = launcher::LaunchConfig {
                 target,
                 root: &root_abs,
@@ -567,16 +597,20 @@ impl CollectiveApp {
                     tx_log.send(UiEvent::Status(msg.to_string()));
                 },
                 move || {
-                    tx_started.send(UiEvent::Status("Minecraft запущен".to_string()));
+                    spawned_cb.store(true, Ordering::SeqCst);
+                    tx_started.send(UiEvent::GameSpawned);
                 },
             )
             .await;
 
-            if let Err(e) = res {
-                tx.send(UiEvent::Status("Ошибка запуска".to_string()));
-                tx.send(UiEvent::Error(e));
+            if spawned.load(Ordering::SeqCst) {
+                tx.send(UiEvent::GameExited(res));
+            } else {
+                let err = res
+                    .err()
+                    .unwrap_or_else(|| "Не удалось запустить Minecraft".to_string());
+                tx.send(UiEvent::GameSetupFailed(err));
             }
-            tx.send(UiEvent::GameBusyDone);
         });
     }
 
@@ -617,7 +651,7 @@ impl CollectiveApp {
     }
 
     fn install_selected_mod(&mut self) {
-        if self.busy {
+        if self.prep_tasks > 0 {
             return;
         }
         let Some(idx) = self.selected_mod_idx else {
@@ -634,7 +668,7 @@ impl CollectiveApp {
             PathBuf::from(dir)
         };
 
-        self.busy = true;
+        self.prep_tasks += 1;
         self.status = format!("Установка {}…", entry.title);
         self.mods_status = self.status.clone();
         let tx = self.tx.clone();
@@ -1430,7 +1464,7 @@ impl eframe::App for CollectiveApp {
 
         if !self.reduce_motion {
             self.shader_time += dt;
-            if self.busy {
+            if self.prep_tasks > 0 {
                 self.shader_pulse = (self.shader_pulse + dt * 1.5).min(0.75);
             } else {
                 self.shader_pulse = (self.shader_pulse - dt * 2.4).max(0.0);
@@ -1799,7 +1833,7 @@ impl eframe::App for CollectiveApp {
                             .truncate(),
                         )
                         .on_hover_text(active_status);
-                        draw_progress_bar(ui, self.busy, self.reduce_motion, &theme);
+                        draw_progress_bar(ui, self.prep_tasks > 0, self.reduce_motion, &theme);
                     });
             });
 
@@ -1885,7 +1919,7 @@ impl CollectiveApp {
         if primary_button(
             ui,
             "Установить и запустить",
-            !self.busy,
+            true,
             avail_w,
             self.reduce_motion,
             theme,
@@ -2318,7 +2352,7 @@ impl CollectiveApp {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let can_install = self.selected_mod_idx.is_some() && !self.busy;
+            let can_install = self.selected_mod_idx.is_some() && self.prep_tasks == 0;
             let install_w = avail_w - 76.0;
             if primary_button(
                 ui,

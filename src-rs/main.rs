@@ -386,12 +386,17 @@ mod tests {
             let root = env::temp_dir().join(format!("collective-lock-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
 
-            let guard = RunningGameGuard::try_acquire(&root, "1.21.11").unwrap();
-            assert!(RunningGameGuard::try_acquire(&root, "1.21.11").is_err());
+            let (guard1, running1) = RunningGameGuard::acquire_shared(&root, "1.21.11").unwrap();
+            assert!(!running1);
+            // A second concurrent launch of the same MC version in the same root is allowed.
+            let (guard2, running2) = RunningGameGuard::acquire_shared(&root, "1.21.11").unwrap();
+            assert!(running2);
             assert!(RunningGameGuard::ensure_not_running(&root, "1.21.11").is_err());
             // Different MC version in same root is allowed
             assert!(RunningGameGuard::ensure_not_running(&root, "1.21.4").is_ok());
-            drop(guard);
+            drop(guard1);
+            assert!(RunningGameGuard::ensure_not_running(&root, "1.21.11").is_err());
+            drop(guard2);
             assert!(RunningGameGuard::ensure_not_running(&root, "1.21.11").is_ok());
 
             let active = Arc::new(AtomicUsize::new(0));
