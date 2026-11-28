@@ -1,4 +1,7 @@
-use crate::config::{default_root_dir, managed_files, managed_ids, replace_file_atomic, Target};
+use crate::config::{
+    default_root_dir, managed_file_allows_id, managed_files, managed_ids, replace_file_atomic,
+    Target,
+};
 use crate::java::java_major;
 use crate::lock::{with_install_lock_async, RunningGameGuard};
 use futures::stream::{self, StreamExt};
@@ -888,7 +891,7 @@ where
                 let lower = filename.to_lowercase();
                 let id = fabric_mod_id(&p).map(|s| s.to_lowercase());
                 if let Some(&managed_id) = managed.get(lower.as_str()) {
-                    if filename != lower || id.as_deref() != Some(managed_id) {
+                    if filename != lower || !managed_file_allows_id(&lower, id.as_deref()) {
                         return Err(format!(
                             "{filename} конфликтует со встроенным модом {managed_id}; перемести файл вручную"
                         ));

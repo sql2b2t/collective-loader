@@ -1,4 +1,4 @@
-use crate::config::{find_target, managed_files, managed_ids};
+use crate::config::{find_target, managed_file_allows_id, managed_files, managed_ids};
 use crate::launcher::{fabric_mod_id, fetch_file};
 use crate::lock::{with_install_lock, with_install_lock_async, RunningGameGuard};
 use regex::Regex;
@@ -353,7 +353,7 @@ where
             let lower = fname.to_lowercase();
             if let Some(&managed_id) = managed.get(lower.as_str()) {
                 let mod_id = fabric_mod_id(path).map(|s| s.to_lowercase());
-                if fname != lower || mod_id.as_deref() != Some(managed_id) {
+                if fname != lower || !managed_file_allows_id(&lower, mod_id.as_deref()) {
                     return Err(format!(
                         "{fname} конфликтует со встроенным модом {managed_id}; перемести файл вручную"
                     ));

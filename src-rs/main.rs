@@ -567,6 +567,19 @@ mod tests {
         launcher::validate_client_jar(&jar_path, "1.21.11").unwrap();
         assert!(launcher::validate_client_jar(&jar_path, "1.21.4").is_err());
 
+        assert!(config::managed_file_allows_id(
+            "baritone.jar",
+            Some("baritone-meteor")
+        ));
+        assert!(config::managed_file_allows_id(
+            "baritone.jar",
+            Some("baritone")
+        ));
+        assert!(!config::managed_file_allows_id(
+            "baritone.jar",
+            Some("sodium")
+        ));
+
         assert!(launcher::match_client_asset_name(
             "collective-1.1.9-mc1.21.4.jar",
             "1.21.4"

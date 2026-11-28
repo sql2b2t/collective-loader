@@ -59,10 +59,24 @@ pub fn managed_files() -> HashMap<&'static str, &'static str> {
     ])
 }
 
+pub fn managed_file_allows_id(lower_filename: &str, found_id: Option<&str>) -> bool {
+    matches!(
+        (lower_filename, found_id),
+        ("collective.jar", Some("collective"))
+            | (
+                "baritone.jar",
+                Some("baritone" | "baritone-meteor" | "baritone-api")
+            )
+            | ("fabric-api.jar", Some("fabric-api"))
+    )
+}
+
 pub fn managed_ids() -> HashSet<&'static str> {
     HashSet::from([
         "collective",
         "baritone",
+        "baritone-meteor",
+        "baritone-api",
         "fabric-api",
         "fabric-language-kotlin",
     ])
