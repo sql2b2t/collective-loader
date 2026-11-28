@@ -31,6 +31,16 @@ pub fn runtime_root() -> PathBuf {
     default_root_dir().join("runtime")
 }
 
+fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub fn java_major(path: &Path) -> Option<u32> {
     if !path.is_file() {
         return None;
@@ -45,12 +55,12 @@ pub fn java_major(path: &Path) -> Option<u32> {
         }
     }
 
-    let mut child = Command::new(path)
-        .arg("-version")
+    let mut cmd = Command::new(path);
+    cmd.arg("-version")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    no_window(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
 
     let start = Instant::now();
     loop {
@@ -458,6 +468,11 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
             File::create(&out_path).map_err(|e| format!("Ошибка создания файла Java: {e}"))?;
         std::io::copy(&mut entry, &mut out_file)
             .map_err(|e| format!("Ошибка записи файла Java: {e}"))?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
+        }
     }
     Ok(())
 }
@@ -478,6 +493,52 @@ pub fn system_ram_mb() -> u32 {
                     }
                 }
             }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
+            if out.status.success() {
+                if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                    if bytes > 0 {
+                        return (bytes / (1024 * 1024)).clamp(2048, 65536) as u32;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        // Safety: `dw_length` is initialized to the exact struct size per Win32 API contract.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ull_total_phys > 0 {
+            return (status.ull_total_phys / (1024 * 1024)).clamp(2048, 65536) as u32;
         }
     }
     16384

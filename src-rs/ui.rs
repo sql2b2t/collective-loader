@@ -77,30 +77,49 @@ impl EventTx {
     }
 }
 
-pub fn run_gui() -> Result<(), String> {
-    let icon = load_window_icon();
+fn build_viewport(icon: &Option<egui::IconData>, custom_chrome: bool) -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Collective")
         .with_inner_size([420.0, 530.0])
         .with_min_inner_size([360.0, 440.0])
         .with_resizable(true)
-        .with_decorations(false)
-        .with_transparent(true);
+        .with_decorations(!custom_chrome)
+        .with_transparent(custom_chrome);
     if let Some(ic) = icon {
-        viewport = viewport.with_icon(Arc::new(ic));
+        viewport = viewport.with_icon(Arc::new(ic.clone()));
     }
+    viewport
+}
 
+pub fn run_gui() -> Result<(), String> {
+    let icon = load_window_icon();
     let options = eframe::NativeOptions {
-        viewport,
+        viewport: build_viewport(&icon, true),
         ..Default::default()
     };
 
-    eframe::run_native(
+    match eframe::run_native(
         "Collective",
         options,
-        Box::new(|cc| Ok(Box::new(CollectiveApp::new(cc)))),
-    )
-    .map_err(|e| format!("Ошибка запуска окна: {e}"))
+        Box::new(|cc| Ok(Box::new(CollectiveApp::new(cc, true)))),
+    ) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // Fallback for environments without compositor / alpha framebuffer support (e.g. bare X11 or VMs).
+            let fallback_options = eframe::NativeOptions {
+                viewport: build_viewport(&icon, false),
+                ..Default::default()
+            };
+            eframe::run_native(
+                "Collective",
+                fallback_options,
+                Box::new(|cc| Ok(Box::new(CollectiveApp::new(cc, false)))),
+            )
+            .map_err(|second_err| {
+                format!("Ошибка запуска окна: {first_err}; резервный запуск: {second_err}")
+            })
+        }
+    }
 }
 
 fn load_window_icon() -> Option<egui::IconData> {
@@ -115,19 +134,28 @@ fn load_window_icon() -> Option<egui::IconData> {
 
 fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let win_reg = format!("{win_dir}\\Fonts\\segoeui.ttf");
+    let win_bold = format!("{win_dir}\\Fonts\\segoeuib.ttf");
     let regular_candidates = [
         "/usr/share/fonts/inter/Inter.ttc",
         "/usr/share/fonts/TTF/Inter-Regular.ttf",
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        win_reg.as_str(),
         "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
     ];
     let bold_candidates = [
         "/usr/share/fonts/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/TTF/Inter-Bold.ttf",
-        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        win_bold.as_str(),
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     ];
 
     let mut has_regular = false;
@@ -222,6 +250,7 @@ struct CollectiveApp {
     reduce_motion: bool,
 
     // Visuals, shaders & motion
+    custom_chrome: bool,
     logo_tex: Option<TextureHandle>,
     typing_pulses: HashMap<&'static str, Instant>,
     hyprland_requested: bool,
@@ -236,7 +265,7 @@ struct CollectiveApp {
 }
 
 impl CollectiveApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, custom_chrome: bool) -> Self {
         install_system_fonts(&cc.egui_ctx);
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -333,6 +362,7 @@ impl CollectiveApp {
             ram_mb,
             max_ram_mb,
             reduce_motion,
+            custom_chrome,
             logo_tex,
             typing_pulses: HashMap::new(),
             hyprland_requested: false,
@@ -1270,7 +1300,49 @@ fn handle_window_resize(ctx: &egui::Context) {
     if let Some((resize_dir, cursor)) = dir {
         ctx.set_cursor_icon(cursor);
         if ctx.input(|i| i.pointer.primary_pressed()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+            #[cfg(target_os = "macos")]
+            {
+                ctx.data_mut(|d| d.insert_temp(Id::new("mac_resize_dir"), resize_dir));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            ctx.data_mut(|d| d.remove::<egui::ResizeDirection>(Id::new("mac_resize_dir")));
+        } else if let Some(active_dir) =
+            ctx.data(|d| d.get_temp::<egui::ResizeDirection>(Id::new("mac_resize_dir")))
+        {
+            let delta = ctx.input(|i| i.pointer.delta());
+            if delta != Vec2::ZERO {
+                let cur = rect.size();
+                let mut next = cur;
+                match active_dir {
+                    egui::ResizeDirection::East => next.x += delta.x,
+                    egui::ResizeDirection::South => next.y += delta.y,
+                    egui::ResizeDirection::SouthEast => {
+                        next.x += delta.x;
+                        next.y += delta.y;
+                    }
+                    egui::ResizeDirection::NorthEast => {
+                        next.x += delta.x;
+                    }
+                    egui::ResizeDirection::SouthWest => {
+                        next.y += delta.y;
+                    }
+                    _ => {}
+                }
+                next.x = next.x.max(360.0);
+                next.y = next.y.max(440.0);
+                if next != cur {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(next));
+                }
+            }
         }
     }
 }
@@ -1373,11 +1445,14 @@ impl eframe::App for CollectiveApp {
         }
 
         self.poll_events(ctx);
-        handle_window_resize(ctx);
+        if self.custom_chrome {
+            handle_window_resize(ctx);
+        }
         let theme = ResolvedTheme::from_palette(&self.palette);
         theme.apply(ctx);
 
         let screen_rect = ctx.screen_rect();
+        let corner_radius = if self.custom_chrome { 24.0 } else { 0.0 };
         let uniforms = ShaderUniforms {
             width: screen_rect.width(),
             height: screen_rect.height(),
@@ -1387,14 +1462,14 @@ impl eframe::App for CollectiveApp {
             accent: color_to_vec3(theme.accent),
             mouse: self.shader_mouse,
             pulse: self.shader_pulse,
-            radius: 24.0,
+            radius: corner_radius,
         };
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(Color32::TRANSPARENT)
-                    .rounding(Rounding::same(24.0))
+                    .rounding(Rounding::same(corner_radius))
                     .stroke(Stroke::NONE)
                     .inner_margin(egui::Margin::same(0.0)),
             )
@@ -1407,71 +1482,80 @@ impl eframe::App for CollectiveApp {
                         uniforms,
                     ));
                 } else {
-                    ui.painter()
-                        .rect_filled(screen_rect, Rounding::same(24.0), theme.background);
+                    ui.painter().rect_filled(
+                        screen_rect,
+                        Rounding::same(corner_radius),
+                        theme.background,
+                    );
                 }
 
                 ui.spacing_mut().item_spacing.y = 0.0;
-                // Titlebar: padding 8 12 0 12, spacing 4, buttons 34x34
-                egui::Frame::none()
-                    .inner_margin(egui::Margin {
-                        left: 12.0,
-                        right: 12.0,
-                        top: 8.0,
-                        bottom: 0.0,
-                    })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let drag_w = (ui.available_width() - 76.0).max(40.0);
-                            let drag_area =
-                                ui.allocate_response(Vec2::new(drag_w, 34.0), egui::Sense::drag());
-                            if drag_area.drag_started_by(egui::PointerButton::Primary) {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                            }
-
-                            for (sym, is_close) in [("—", false), ("×", true)] {
-                                let (brect, bresp) = ui.allocate_exact_size(
-                                    Vec2::new(34.0, 34.0),
-                                    egui::Sense::click(),
+                if self.custom_chrome {
+                    // Titlebar: padding 8 12 0 12, spacing 4, buttons 34x34
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin {
+                            left: 12.0,
+                            right: 12.0,
+                            top: 8.0,
+                            bottom: 0.0,
+                        })
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let drag_w = (ui.available_width() - 76.0).max(40.0);
+                                let drag_area = ui.allocate_response(
+                                    Vec2::new(drag_w, 34.0),
+                                    egui::Sense::drag(),
                                 );
-                                let h_dur = if self.reduce_motion { 0.0 } else { 0.12 };
-                                let h_t = ctx.animate_bool_with_time(
-                                    bresp.id.with("win_btn"),
-                                    bresp.hovered(),
-                                    h_dur,
-                                );
-                                if h_t > 0.01 {
-                                    ui.painter().rect_filled(
-                                        brect,
-                                        Rounding::same(20.0),
-                                        Color32::from_rgba_unmultiplied(
-                                            theme.raised.r(),
-                                            theme.raised.g(),
-                                            theme.raised.b(),
-                                            (h_t * 255.0).round() as u8,
-                                        ),
-                                    );
+                                if drag_area.drag_started_by(egui::PointerButton::Primary) {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                                 }
-                                ui.painter().text(
-                                    brect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    sym,
-                                    FontId::proportional(16.0),
-                                    lerp_color(theme.muted, theme.text, h_t),
-                                );
-                                if bresp.clicked() {
-                                    if is_close {
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    } else {
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(
-                                            true,
-                                        ));
+
+                                for (sym, is_close) in [("—", false), ("×", true)] {
+                                    let (brect, bresp) = ui.allocate_exact_size(
+                                        Vec2::new(34.0, 34.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let h_dur = if self.reduce_motion { 0.0 } else { 0.12 };
+                                    let h_t = ctx.animate_bool_with_time(
+                                        bresp.id.with("win_btn"),
+                                        bresp.hovered(),
+                                        h_dur,
+                                    );
+                                    if h_t > 0.01 {
+                                        ui.painter().rect_filled(
+                                            brect,
+                                            Rounding::same(20.0),
+                                            Color32::from_rgba_unmultiplied(
+                                                theme.raised.r(),
+                                                theme.raised.g(),
+                                                theme.raised.b(),
+                                                (h_t * 255.0).round() as u8,
+                                            ),
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        brect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        sym,
+                                        FontId::proportional(16.0),
+                                        lerp_color(theme.muted, theme.text, h_t),
+                                    );
+                                    if bresp.clicked() {
+                                        if is_close {
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        } else {
+                                            ctx.send_viewport_cmd(
+                                                egui::ViewportCommand::Minimized(true),
+                                            );
+                                        }
                                     }
                                 }
-                            }
+                            });
                         });
-                    });
+                } else {
+                    ui.add_space(12.0);
+                }
 
                 // Hero with smooth logo collapse/expand
                 let hero_dur = if self.reduce_motion { 0.0 } else { 0.22 };

@@ -8,7 +8,7 @@ if errorlevel 1 exit /b 1
 cargo build --release --offline
 if errorlevel 1 exit /b 1
 
-target\release\collective-launcher.exe --self-test
+start /wait /b "" target\release\collective-launcher.exe --self-test
 if errorlevel 1 exit /b 1
 
 copy /y target\release\collective-launcher.exe collective-launcher.new.exe >nul

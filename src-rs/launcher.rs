@@ -100,6 +100,16 @@ pub fn parse_os_version_output(os_kind: &str, output: &str) -> Option<String> {
     }
 }
 
+fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub fn os_version() -> &'static str {
     static OS_VER: OnceLock<String> = OnceLock::new();
     OS_VER
@@ -126,7 +136,9 @@ pub fn os_version() -> &'static str {
             }
             #[cfg(windows)]
             {
-                if let Ok(out) = Command::new("cmd").args(["/c", "ver"]).output() {
+                let mut cmd = Command::new("cmd");
+                cmd.args(["/c", "ver"]);
+                if let Ok(out) = no_window(&mut cmd).output() {
                     if out.status.success() {
                         if let Some(v) = parse_os_version_output(
                             "windows",
@@ -947,11 +959,13 @@ where
             .map_err(|e| format!("Не удалось клонировать дескриптор лога: {e}"))?;
 
         let abs_arg_file = fs::canonicalize(&arg_file).unwrap_or_else(|_| arg_file.clone());
-        let child = Command::new(java_path)
+        let mut child_cmd = Command::new(java_path);
+        child_cmd
             .arg(format!("@{}", abs_arg_file.display()))
             .current_dir(&game_dir)
             .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err))
+            .stderr(Stdio::from(log_err));
+        let child = no_window(&mut child_cmd)
             .spawn()
             .map_err(|e| {
                 let _ = fs::remove_file(&arg_file);
