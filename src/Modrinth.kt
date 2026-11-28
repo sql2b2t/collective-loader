@@ -12,6 +12,8 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Duration
+import java.util.Comparator
+import java.util.Locale
 
 data class ModEntry(val id:String,val title:String,val description:String,val iconUrl:String,val downloads:Long)
 object Modrinth {
@@ -36,6 +38,10 @@ object Modrinth {
     fun install(project:String,mc:String,root:Path,report:(String)->Unit) {
         require(mc in targets.map { it.mc }); require(project.matches(Regex("[A-Za-z0-9]{8}")))
         if(project in builtin) { report("Эта зависимость уже входит в сборку"); return }
+        InstallLock.withLock(root) { installLocked(project,mc,root,report) }
+    }
+
+    private fun installLocked(project:String,mc:String,root:Path,report:(String)->Unit) {
         val planned=linkedMapOf<String,File>();val visited=mutableSetOf<String>()
         fun visit(id:String,versionId:String?=null) {
             if(id in builtin || !visited.add(id))return
@@ -46,23 +52,53 @@ object Modrinth {
             val files=ver.getAsJsonArray("files").map{it.asJsonObject};val chosen=files.firstOrNull{it.get("primary")?.asBoolean==true}?:files.firstOrNull()?:error("У мода нет файла")
             val filename=value(chosen,"filename");val sha=value(chosen.getAsJsonObject("hashes"),"sha512");val url=value(chosen,"url")
             require(filename.endsWith(".jar",true)&&filename==Path.of(filename).fileName.toString()&&!filename.contains('\\')&&sha.matches(Regex("[0-9a-fA-F]{128}"))&&url.startsWith("https://")){"Некорректный файл мода"}
-            check(filename !in setOf("collective.jar","baritone.jar","fabric-api.jar")){"Файл конфликует со сборкой"}
-            val old=planned.putIfAbsent(filename,File(filename,url,sha.lowercase(),value(ver,"name")));check(old==null || old.sha512==sha.lowercase()){ "Конфликт имён модов: $filename" }
+            check(filename.lowercase(Locale.ROOT) !in ManagedMods.files.keys){"Файл конфликтует со сборкой: $filename"}
+            val old=planned.putIfAbsent(filename.lowercase(Locale.ROOT),File(filename,url,sha.lowercase(),value(ver,"name")));check(old==null || old.sha512==sha.lowercase()){ "Конфликт имён модов: $filename" }
         }
         visit(project)
         val dir=root.resolve(mc).resolve("mods");Files.createDirectories(dir)
+        Files.list(dir).use { stream -> stream.filter { Files.isDirectory(it) && it.fileName.toString().startsWith(".modrinth-") }.forEach { deleteTree(it) } }
+        fun modId(p:Path):String? = runCatching { java.util.zip.ZipFile(p.toFile()).use { z -> val entry=z.getEntry("fabric.mod.json") ?: return@use null; val obj=JsonParser.parseString(z.getInputStream(entry).bufferedReader().use { it.readText() }).asJsonObject; value(obj,"id").ifBlank { null } } }.getOrNull()
         val existing=Files.list(dir).use { s->s.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".jar",true) }.toList() }
+        val existingByName=existing.associateBy { it.fileName.toString().lowercase(Locale.ROOT) }
+        existing.forEach { path ->
+            val filename=path.fileName.toString()
+            val managedId=ManagedMods.files[filename.lowercase(Locale.ROOT)]
+            if(managedId!=null) check(filename==filename.lowercase(Locale.ROOT) && modId(path)?.lowercase(Locale.ROOT)==managedId) {
+                "${path.fileName} конфликтует со встроенным модом $managedId; перемести файл вручную"
+            }
+        }
         val existingHashes=existing.associateWith { digest(it) }.values.toSet()
         val pending=planned.values.filter { it.sha512 !in existingHashes }
-        pending.forEach { check(!Files.exists(dir.resolve(it.name))) { "Файл ${it.name} уже существует и отличается; переименуй его вручную" } }
-        fun modId(p:Path):String? = runCatching { java.util.zip.ZipFile(p.toFile()).use { z -> val entry=z.getEntry("fabric.mod.json") ?: return@use null; val obj=JsonParser.parseString(z.getInputStream(entry).bufferedReader().use { it.readText() }).asJsonObject; value(obj,"id").ifBlank { null } } }.getOrNull()
-        val knownIds=existing.mapNotNull { p -> modId(p)?.let { it to p.fileName.toString() } }.toMap().toMutableMap()
+        pending.forEach { file ->
+            val collision=existingByName[file.name.lowercase(Locale.ROOT)]
+            check(collision==null) { "Файл ${collision?.fileName} уже существует и отличается; переименуй его вручную" }
+        }
+        val knownIds=existing.mapNotNull { p -> modId(p)?.lowercase(Locale.ROOT)?.let { it to p.fileName.toString() } }.toMap().toMutableMap()
         val staging=Files.createTempDirectory(dir,".modrinth-")
+        val committed=mutableListOf<Path>()
         try {
             pending.forEach { f->report("Загрузка: ${f.title}"); val p=staging.resolve(f.name); fetch(f.url,p); check(digest(p)==f.sha512) { "Контрольная сумма не совпала: ${f.name}" } }
-            pending.forEach { f -> val id=modId(staging.resolve(f.name)); if(id!=null) { val old=knownIds.putIfAbsent(id,f.name); check(old==null) { "Мод $id уже установлен в файле $old; удали старую версию вручную" } } }
-            pending.forEach { f-> Files.move(staging.resolve(f.name),dir.resolve(f.name)) }
-        } finally { Files.list(staging).use { stream->stream.forEach { Files.deleteIfExists(it) } }; Files.deleteIfExists(staging) }
+            pending.forEach { f ->
+                val id=modId(staging.resolve(f.name))?.lowercase(Locale.ROOT)
+                if(id!=null) {
+                    check(id !in ManagedMods.ids) { "Мод ID $id зарезервирован сборкой" }
+                    val old=knownIds.putIfAbsent(id,f.name)
+                    check(old==null) { "Мод $id уже установлен в файле $old; удали старую версию вручную" }
+                }
+            }
+            try {
+                pending.forEach { f -> val destination=dir.resolve(f.name);Files.move(staging.resolve(f.name),destination);committed.add(destination) }
+            } catch(e:Exception) {
+                committed.asReversed().forEach { path -> runCatching { Files.deleteIfExists(path) }.onFailure(e::addSuppressed) }
+                throw e
+            }
+        } finally { deleteTree(staging) }
         report(if(pending.isEmpty()) "Мод уже установлен" else "Установлено файлов: ${pending.size}")
+    }
+
+    private fun deleteTree(path:Path) {
+        if(!Files.exists(path))return
+        Files.walk(path).use { stream -> stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
     }
 }

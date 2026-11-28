@@ -1,0 +1,585 @@
+mod config;
+mod java;
+mod launcher;
+mod lock;
+mod modrinth;
+mod shader;
+mod theme;
+mod ui;
+
+use config::{find_target, TARGETS};
+use serde_json::json;
+use std::env;
+use std::path::PathBuf;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    match args.get(1).map(|s| s.as_str()) {
+        Some("--self-test") => {
+            if let Err(e) = run_self_test() {
+                eprintln!("self-test FAILED: {e}");
+                std::process::exit(1);
+            }
+            println!("self-test OK");
+        }
+        Some("--java-test") => {
+            let req = args
+                .get(2)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(21);
+            match java::find(req, "") {
+                Ok(p) => println!("Java {req}: {}", p.display()),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("--modrinth-test") => {
+            if args.len() != 5 {
+                eprintln!("Usage: --modrinth-test MC_VERSION QUERY PROJECT_ID");
+                std::process::exit(1);
+            }
+            let rt = tokio::runtime::Runtime::new().expect("tokio");
+            rt.block_on(async {
+                let results = modrinth::search(&args[3], &args[2], 0)
+                    .await
+                    .expect("search");
+                assert!(!results.is_empty(), "empty search results");
+                println!("search OK: {}", results[0].title);
+                let tmp = env::temp_dir().join("collective-mod-test-rs");
+                modrinth::install(&args[4], &args[2], &tmp, |msg| println!("{msg}"))
+                    .await
+                    .expect("install");
+                println!("install OK");
+            });
+        }
+        Some("--run") => {
+            if args.len() != 6 {
+                eprintln!("Usage: --run VERSION ROOT USER JAVA");
+                std::process::exit(1);
+            }
+            let Some(target) = find_target(&args[2]) else {
+                eprintln!("Неизвестная версия: {}", args[2]);
+                std::process::exit(1);
+            };
+            let root = PathBuf::from(&args[3]);
+            let user = &args[4];
+            let java_path = PathBuf::from(&args[5]);
+            let client = match launcher::resolve_client_jar(target.mc) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
+            let rt = tokio::runtime::Runtime::new().expect("tokio");
+            let cfg = launcher::LaunchConfig {
+                target,
+                root: &root,
+                user,
+                java_path: &java_path,
+                client_jar: &client,
+                ram_mb: 3072,
+            };
+            if let Err(e) = rt.block_on(launcher::run_game(cfg, |msg| println!("{msg}"), || {})) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            if let Err(e) = ui::run_gui() {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn run_self_test() -> Result<(), String> {
+    if TARGETS.len() != 3 {
+        return Err("Expected 3 targets".to_string());
+    }
+    let mp = launcher::maven_path("org.ow2.asm:asm:9.10.1")?;
+    if mp != "org/ow2/asm/asm/9.10.1/asm-9.10.1.jar" {
+        return Err(format!("Unexpected maven_path: {mp}"));
+    }
+    let range = json!({
+        "rules": [{
+            "action": "allow",
+            "os": { "name": "windows", "versionRange": { "min": "10.0.17134" } }
+        }]
+    });
+    if !launcher::allowed(&range, "10.0.19045", "windows") {
+        return Err("Expected windows 10.0.19045 to be allowed".to_string());
+    }
+    if launcher::allowed(&range, "10.0.15000", "windows") {
+        return Err("Expected windows 10.0.15000 to be disallowed".to_string());
+    }
+    if theme::parse_hex("#a😀b").is_some() {
+        return Err("Expected invalid UTF-8 color to return None".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Properties;
+    use crate::lock::{with_install_lock_async, RunningGameGuard};
+    use crate::theme::{parse_hex, to_hex};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_maven_path_with_and_without_classifier() {
+        assert_eq!(
+            launcher::maven_path("org.ow2.asm:asm:9.10.1").unwrap(),
+            "org/ow2/asm/asm/9.10.1/asm-9.10.1.jar"
+        );
+        assert_eq!(
+            launcher::maven_path("org.lwjgl:lwjgl:3.3.3:natives-linux").unwrap(),
+            "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar"
+        );
+    }
+
+    #[test]
+    fn test_safe_path_rejects_traversal() {
+        let root = PathBuf::from("/tmp/mc");
+        assert!(launcher::safe_path(&root, "net/minecraft/client.jar").is_ok());
+        assert!(launcher::safe_path(&root, "../escape.jar").is_err());
+        assert!(launcher::safe_path(&root, "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn test_allowed_os_version_range_and_arch() {
+        let range = json!({
+            "rules": [{
+                "action": "allow",
+                "os": { "name": "windows", "versionRange": { "min": "10.0.17134" } }
+            }]
+        });
+        assert!(launcher::allowed_with_arch(
+            &range,
+            "10.0.19045",
+            "windows",
+            "amd64"
+        ));
+        assert!(!launcher::allowed_with_arch(
+            &range,
+            "10.0.15000",
+            "windows",
+            "amd64"
+        ));
+        assert!(!launcher::allowed_with_arch(
+            &range,
+            "10.0.19045",
+            "linux",
+            "amd64"
+        ));
+
+        let x86_rule = json!({
+            "rules": [{
+                "action": "allow",
+                "os": { "arch": "x86" }
+            }]
+        });
+        assert!(!launcher::allowed_with_arch(
+            &x86_rule, "6.0", "linux", "amd64"
+        ));
+        assert!(launcher::allowed_with_arch(
+            &x86_rule, "10.0", "windows", "x86"
+        ));
+    }
+
+    #[test]
+    fn test_os_version_parsers() {
+        assert_eq!(
+            launcher::parse_os_version_output(
+                "windows",
+                "Microsoft Windows [Version 10.0.19045.5011]"
+            ),
+            Some("10.0.19045.5011".to_string())
+        );
+        assert_eq!(
+            launcher::parse_os_version_output("osx", "14.6.1\n"),
+            Some("14.6.1".to_string())
+        );
+        assert!(!launcher::os_version().is_empty() || cfg!(windows) || cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn test_java_version_parsing() {
+        assert_eq!(
+            java::parse_java_version("openjdk version \"21.0.7\" 2025-04-15"),
+            Some(21)
+        );
+        assert_eq!(
+            java::parse_java_version("java version \"1.8.0_412\""),
+            Some(8)
+        );
+        assert_eq!(
+            java::parse_java_version("openjdk version \"25\" 2025-09-16"),
+            Some(25)
+        );
+    }
+
+    #[test]
+    fn test_offline_uuid_matches_java() {
+        // Exact Java UUID.nameUUIDFromBytes("OfflinePlayer:Player".getBytes(UTF_8)) without dashes
+        assert_eq!(
+            launcher::java_name_uuid("OfflinePlayer:Player"),
+            "a01e3843e5213998958af459800e4d11"
+        );
+    }
+
+    #[test]
+    fn test_properties_roundtrip_and_unicode_and_errors() {
+        let tmp =
+            env::temp_dir().join(format!("collective-test-{}.properties", std::process::id()));
+        let mut props = Properties::default();
+        props.set("username", "Игрок_1");
+        props.set("directory", "/home/user/mc:dir");
+        props.set("reduceMotion", "true");
+        props.save_to(&tmp).unwrap();
+
+        let loaded = Properties::load_from(&tmp).unwrap();
+        assert_eq!(loaded.get("username", ""), "Игрок_1");
+        assert_eq!(loaded.get("directory", ""), "/home/user/mc:dir");
+        assert_eq!(loaded.get("reduceMotion", "false"), "true");
+
+        // Java \uXXXX + surrogate pair + line continuation compatibility
+        std::fs::write(
+            &tmp,
+            "greeting=\\u041f\\u0440\\u0438\\u0432\\u0435\\u0442 \\\n  \\uD83D\\uDE00\n",
+        )
+        .unwrap();
+        let java_loaded = Properties::load_from(&tmp).unwrap();
+        assert_eq!(java_loaded.get("greeting", ""), "Привет 😀");
+
+        // Invalid UTF-8 triggers explicit Err instead of silent fallback
+        std::fs::write(&tmp, [0xff_u8, 0xfe, 0x00]).unwrap();
+        assert!(Properties::load_from(&tmp).is_err());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_theme_hex_unicode_safety() {
+        let rgb = parse_hex("#f4b3ce").unwrap();
+        assert_eq!(to_hex(rgb), "#f4b3ce");
+        assert_eq!(parse_hex("#a😀b"), None);
+        assert_eq!(parse_hex("#абв"), None);
+        assert_eq!(parse_hex("#12345"), None);
+        assert_eq!(parse_hex("#zzzzzz"), None);
+        assert_eq!(parse_hex("invalid"), None);
+    }
+
+    #[test]
+    fn test_installed_mods_list_toggle_delete() {
+        let root = env::temp_dir().join(format!("collective-mods-test-{}", std::process::id()));
+        let mods_dir = root.join("1.21.11").join("mods");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        std::fs::write(mods_dir.join("collective.jar"), b"builtin").unwrap();
+        std::fs::write(mods_dir.join("sodium.jar"), b"user-mod").unwrap();
+
+        let items = modrinth::list_installed_mods(&root, "1.21.11").unwrap();
+        assert_eq!(items.len(), 2);
+        let user_mod = items.iter().find(|m| m.filename == "sodium.jar").unwrap();
+        assert!(!user_mod.managed);
+        assert!(user_mod.enabled);
+
+        let builtin = items
+            .iter()
+            .find(|m| m.filename == "collective.jar")
+            .unwrap();
+        assert!(builtin.managed);
+        assert!(modrinth::toggle_installed_mod(&root, builtin).is_err());
+
+        let now_enabled = modrinth::toggle_installed_mod(&root, user_mod).unwrap();
+        assert!(!now_enabled);
+        assert!(mods_dir.join("sodium.jar.disabled").is_file());
+
+        let items2 = modrinth::list_installed_mods(&root, "1.21.11").unwrap();
+        let disabled_mod = items2
+            .iter()
+            .find(|m| m.filename == "sodium.jar.disabled")
+            .unwrap();
+        assert!(!disabled_mod.enabled);
+        modrinth::delete_installed_mod(&root, disabled_mod).unwrap();
+        assert!(!mods_dir.join("sodium.jar.disabled").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parallel_fetch_same_destination_4mib() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let payload: Vec<u8> = (0..(4 * 1024 * 1024))
+                .map(|i| ((i * 31 + 7) % 251) as u8)
+                .collect();
+            let expected_sha256 = hex::encode(Sha256::digest(&payload));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = Arc::new(payload);
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let body = body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    });
+                }
+            });
+
+            let root =
+                env::temp_dir().join(format!("collective-fetch-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let dest = root.join("bundle.jar");
+            let url = format!("http://{addr}/bundle.jar");
+            let http = reqwest::Client::new();
+
+            let (r1, r2) = futures::join!(
+                launcher::fetch_file(&http, &url, &dest, "", &expected_sha256),
+                launcher::fetch_file(&http, &url, &dest, "", &expected_sha256),
+            );
+            r1.unwrap();
+            r2.unwrap();
+            let _ = server.await;
+
+            assert!(dest.is_file());
+            let left_parts: Vec<_> = std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                .collect();
+            assert!(left_parts.is_empty());
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn test_install_lock_async_and_running_game_conflict() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let root = env::temp_dir().join(format!("collective-lock-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+
+            let guard = RunningGameGuard::try_acquire(&root, "1.21.11").unwrap();
+            assert!(RunningGameGuard::try_acquire(&root, "1.21.11").is_err());
+            assert!(RunningGameGuard::ensure_not_running(&root, "1.21.11").is_err());
+            // Different MC version in same root is allowed
+            assert!(RunningGameGuard::ensure_not_running(&root, "1.21.4").is_ok());
+            drop(guard);
+            assert!(RunningGameGuard::ensure_not_running(&root, "1.21.11").is_ok());
+
+            let active = Arc::new(AtomicUsize::new(0));
+            let max_concurrent = Arc::new(AtomicUsize::new(0));
+            let a1 = active.clone();
+            let m1 = max_concurrent.clone();
+            let a2 = active.clone();
+            let m2 = max_concurrent.clone();
+            let r1 = root.clone();
+            let r2 = root.clone();
+
+            let (res1, res2) = futures::join!(
+                with_install_lock_async(&r1, || async move {
+                    let cur = a1.fetch_add(1, Ordering::SeqCst) + 1;
+                    m1.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    a1.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                with_install_lock_async(&r2, || async move {
+                    let cur = a2.fetch_add(1, Ordering::SeqCst) + 1;
+                    m2.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    a2.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            );
+            res1.unwrap();
+            res2.unwrap();
+            assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn test_modrinth_dependency_version_conflict_and_cycle() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sha = "a".repeat(128);
+            let sha_c = sha.clone();
+            let conflict_res = modrinth::resolve_dependencies_with(
+                "root0001",
+                "1.21.11",
+                move |id, vid| {
+                    let sha = sha_c.clone();
+                    async move {
+                        let v = match (id.as_str(), vid.as_deref()) {
+                            ("root0001", None) => json!({
+                                "id": "verroot1",
+                                "project_id": "root0001",
+                                "name": "Root",
+                                "game_versions": ["1.21.11"],
+                                "loaders": ["fabric"],
+                                "dependencies": [
+                                    {"dependency_type": "required", "project_id": "moda0001", "version_id": ""},
+                                    {"dependency_type": "required", "project_id": "modb0001", "version_id": ""}
+                                ],
+                                "files": [{"primary": true, "filename": "root.jar", "url": "https://cdn.modrinth.com/root.jar", "hashes": {"sha512": sha}}]
+                            }),
+                            ("moda0001", None) => json!({
+                                "id": "vermoda1",
+                                "project_id": "moda0001",
+                                "name": "ModA",
+                                "game_versions": ["1.21.11"],
+                                "loaders": ["fabric"],
+                                "dependencies": [
+                                    {"dependency_type": "required", "project_id": "shared01", "version_id": "vshared1"}
+                                ],
+                                "files": [{"primary": true, "filename": "moda.jar", "url": "https://cdn.modrinth.com/moda.jar", "hashes": {"sha512": sha}}]
+                            }),
+                            ("modb0001", None) => json!({
+                                "id": "vermodb1",
+                                "project_id": "modb0001",
+                                "name": "ModB",
+                                "game_versions": ["1.21.11"],
+                                "loaders": ["fabric"],
+                                "dependencies": [
+                                    {"dependency_type": "required", "project_id": "shared01", "version_id": "vshared2"}
+                                ],
+                                "files": [{"primary": true, "filename": "modb.jar", "url": "https://cdn.modrinth.com/modb.jar", "hashes": {"sha512": sha}}]
+                            }),
+                            ("shared01", Some("vshared1")) => json!({
+                                "id": "vshared1",
+                                "project_id": "shared01",
+                                "name": "Shared v1",
+                                "game_versions": ["1.21.11"],
+                                "loaders": ["fabric"],
+                                "dependencies": [],
+                                "files": [{"primary": true, "filename": "shared-1.jar", "url": "https://cdn.modrinth.com/s1.jar", "hashes": {"sha512": sha}}]
+                            }),
+                            ("shared01", Some("vshared2")) => json!({
+                                "id": "vshared2",
+                                "project_id": "shared01",
+                                "name": "Shared v2",
+                                "game_versions": ["1.21.11"],
+                                "loaders": ["fabric"],
+                                "dependencies": [],
+                                "files": [{"primary": true, "filename": "shared-2.jar", "url": "https://cdn.modrinth.com/s2.jar", "hashes": {"sha512": sha}}]
+                            }),
+                            _ => unreachable!(),
+                        };
+                        Ok(v)
+                    }
+                },
+            )
+            .await;
+
+            assert!(conflict_res.is_err());
+            assert!(conflict_res
+                .unwrap_err()
+                .contains("Конфликт версий зависимости"));
+
+            // Cyclic dependency with compatible version terminates cleanly
+            let sha_cyc = "b".repeat(128);
+            let cycle_res = modrinth::resolve_dependencies_with(
+                "cyca0001",
+                "1.21.11",
+                move |id, _vid| {
+                    let sha = sha_cyc.clone();
+                    async move {
+                        let v = match id.as_str() {
+                            "cyca0001" => json!({
+                                "id": "vcyca001",
+                                "project_id": "cyca0001",
+                                "name": "CycA",
+                                "game_versions": ["1.21.11"],
+                                "loaders": ["fabric"],
+                                "dependencies": [{"dependency_type": "required", "project_id": "cycb0001", "version_id": ""}],
+                                "files": [{"primary": true, "filename": "cyca.jar", "url": "https://cdn.modrinth.com/a.jar", "hashes": {"sha512": sha}}]
+                            }),
+                            "cycb0001" => json!({
+                                "id": "vcycb001",
+                                "project_id": "cycb0001",
+                                "name": "CycB",
+                                "game_versions": ["1.21.11"],
+                                "loaders": ["fabric"],
+                                "dependencies": [{"dependency_type": "required", "project_id": "cyca0001", "version_id": "vcyca001"}],
+                                "files": [{"primary": true, "filename": "cycb.jar", "url": "https://cdn.modrinth.com/b.jar", "hashes": {"sha512": sha}}]
+                            }),
+                            _ => unreachable!(),
+                        };
+                        Ok(v)
+                    }
+                },
+            )
+            .await;
+
+            assert_eq!(cycle_res.unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn test_resolve_client_jar_and_early_validation() {
+        let resolved = launcher::resolve_client_jar("1.21.11").unwrap();
+        assert!(resolved.is_file());
+        launcher::validate_client_jar(&resolved, "1.21.11").unwrap();
+        assert!(launcher::validate_client_jar(&resolved, "1.21.4").is_err());
+    }
+
+    #[test]
+    fn test_installed_mod_icon_extraction() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let root = env::temp_dir().join(format!("collective-modicon-test-{}", std::process::id()));
+        let mods_dir = root.join("1.21.11").join("mods");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let jar_path = mods_dir.join("iconmod.jar");
+        let file = std::fs::File::create(&jar_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(
+            br#"{"id":"iconmod","name":"Icon Mod","version":"1.0.0","icon":{"32":"assets/iconmod/32.png","64":"assets/iconmod/64.png"}}"#,
+        )
+        .unwrap();
+        zw.start_file("assets/iconmod/64.png", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"PNGDATA").unwrap();
+        zw.finish().unwrap();
+
+        let list = modrinth::list_installed_mods(&root, "1.21.11").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].icon_entry.as_deref(), Some("assets/iconmod/64.png"));
+        let bytes =
+            modrinth::read_mod_icon_bytes(&list[0].path, list[0].icon_entry.as_deref().unwrap())
+                .unwrap();
+        assert_eq!(bytes, b"PNGDATA");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

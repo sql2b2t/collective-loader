@@ -35,7 +35,17 @@ class ModResultCell : ListCell<ModEntry>() {
                     val req=HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(15)).header("User-Agent","collective-local-launcher/1.0").build()
                     val r=http.send(req,HttpResponse.BodyHandlers.ofInputStream());if(r.statusCode()!=200) { r.body().close();return@runCatching null }
                     val bytes=r.body().use { it.readNBytes(3*1024*1024+1) };if(bytes.size>3*1024*1024)return@runCatching null
-                    ImageIO.read(bytes.inputStream())?.takeIf { it.width in 1..2048 && it.height in 1..2048 }
+                    val input=ImageIO.createImageInputStream(bytes.inputStream()) ?: return@runCatching null
+                    input.use { imageInput ->
+                        val reader=ImageIO.getImageReaders(imageInput).asSequence().firstOrNull() ?: return@use null
+                        try {
+                            reader.input=imageInput
+                            val width=reader.getWidth(0);val height=reader.getHeight(0)
+                            if(width !in 1..4096 || height !in 1..4096 || width.toLong()*height>16_777_216L) return@use null
+                            val sample=kotlin.math.ceil(maxOf(width,height)/96.0).toInt().coerceAtLeast(1)
+                            reader.read(0,reader.defaultReadParam.apply { setSourceSubsampling(sample,sample,0,0) })
+                        } finally { reader.dispose() }
+                    }
                 }.getOrNull()
             },executor) }
         }

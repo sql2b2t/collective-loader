@@ -54,7 +54,7 @@ object MicrosoftAuth {
             form(mapOf("client_id" to clientId, "scope" to "XboxLive.signin offline_access"))
         ), "Microsoft OAuth")
         val deviceCode = device.get("device_code").asString
-        val interval = device.get("interval")?.asLong ?: 5L
+        var interval = (device.get("interval")?.asLong ?: 5L).coerceAtLeast(1L)
         val expiresAt = System.currentTimeMillis() + (device.get("expires_in")?.asLong ?: 900L) * 1000L
         onDeviceCode(DeviceLogin(device.get("verification_uri").asString, device.get("user_code").asString, device.get("message")?.asString ?: ""))
 
@@ -68,7 +68,7 @@ object MicrosoftAuth {
             if (code in 200..299) microsoftToken = token.get("access_token").asString
             else when (token.get("error")?.asString) {
                 "authorization_pending" -> Unit
-                "slow_down" -> Thread.sleep(5000L)
+                "slow_down" -> interval += 5L
                 "authorization_declined" -> error("Вход Microsoft отменён.")
                 "expired_token" -> error("Код Microsoft истёк. Запусти вход заново.")
                 else -> requireOk(code to token, "Microsoft OAuth")

@@ -1,0 +1,247 @@
+use crate::config::Properties;
+use egui::{style::ScrollStyle, Color32, Stroke, Style, Visuals};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub background: [u8; 3],
+    pub surface: [u8; 3],
+    pub accent: [u8; 3],
+    pub text: [u8; 3],
+}
+
+pub const PINK: &str = "Розовая MD3";
+pub const CUSTOM: &str = "Своя тема";
+
+pub const BUILT_IN_THEMES: &[(&str, &str, &str, &str, &str)] = &[
+    (PINK, "#171319", "#241e25", "#f4b3ce", "#f6eaf0"),
+    ("Тёмная", "#111318", "#1c1f26", "#a9c7ff", "#e2e7f0"),
+    ("Сакура", "#21161c", "#302129", "#ffb1c8", "#ffecf1"),
+    ("Лаванда", "#15121c", "#221e2c", "#cfbcff", "#ece6f4"),
+    ("Ирис", "#12131e", "#1f2030", "#bdc2ff", "#e5e5f5"),
+    ("Океан", "#0f141c", "#1b2633", "#9ecaff", "#e0e8f5"),
+    ("Лёд", "#0d161b", "#192830", "#8fd3ee", "#dcecf3"),
+    ("Бирюза", "#0e1716", "#1b2b29", "#83d5c6", "#dceee9"),
+    ("Мята", "#101713", "#1d2b22", "#9bd5aa", "#e0eddf"),
+    ("Лес", "#13170e", "#252c1d", "#b2ce8e", "#e5ecd9"),
+    ("Лайм", "#16170d", "#2a2c1c", "#c9cf83", "#eaeed5"),
+    ("Мёд", "#1b160c", "#302819", "#e9c46b", "#f3e8cf"),
+    ("Персик", "#1d140f", "#33251e", "#ffb68c", "#f9e3d6"),
+    ("Коралл", "#1e1212", "#342222", "#ffb4a8", "#f8e2df"),
+    ("Роза", "#1c1218", "#30212a", "#eeb4d2", "#f4e2ec"),
+];
+
+pub fn theme_names() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = BUILT_IN_THEMES.iter().map(|t| t.0).collect();
+    v.push(CUSTOM);
+    v
+}
+
+pub fn selected_theme(props: &Properties) -> String {
+    let raw = props.get("theme", PINK);
+    if theme_names().contains(&raw.as_str()) {
+        raw
+    } else {
+        PINK.to_string()
+    }
+}
+
+pub fn palette_from_props(props: &Properties) -> ThemePalette {
+    let sel = selected_theme(props);
+    if let Some((_, bg, sf, ac, tx)) = BUILT_IN_THEMES.iter().find(|t| t.0 == sel) {
+        return ThemePalette {
+            background: parse_hex(bg).unwrap(),
+            surface: parse_hex(sf).unwrap(),
+            accent: parse_hex(ac).unwrap(),
+            text: parse_hex(tx).unwrap(),
+        };
+    }
+    ThemePalette {
+        background: props
+            .get_opt("theme.background")
+            .and_then(parse_hex)
+            .unwrap_or_else(|| parse_hex("#171319").unwrap()),
+        surface: props
+            .get_opt("theme.surface")
+            .and_then(parse_hex)
+            .unwrap_or_else(|| parse_hex("#241e25").unwrap()),
+        accent: props
+            .get_opt("theme.accent")
+            .and_then(parse_hex)
+            .unwrap_or_else(|| parse_hex("#f4b3ce").unwrap()),
+        text: props
+            .get_opt("theme.text")
+            .and_then(parse_hex)
+            .unwrap_or_else(|| parse_hex("#f6eaf0").unwrap()),
+    }
+}
+
+pub fn parse_hex(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+pub fn to_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+pub fn rgb_color(rgb: [u8; 3]) -> Color32 {
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+pub fn color_to_vec3(c: Color32) -> [f32; 3] {
+    [
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+    ]
+}
+
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8,
+    )
+}
+
+pub fn mix_rgb(a: [u8; 3], b: [u8; 3], amount: f32) -> [u8; 3] {
+    let t = amount.clamp(0.0, 1.0);
+    [
+        (a[0] as f32 * (1.0 - t) + b[0] as f32 * t).round() as u8,
+        (a[1] as f32 * (1.0 - t) + b[1] as f32 * t).round() as u8,
+        (a[2] as f32 * (1.0 - t) + b[2] as f32 * t).round() as u8,
+    ]
+}
+
+pub fn mix(a: [u8; 3], b: [u8; 3], amount: f32) -> Color32 {
+    rgb_color(mix_rgb(a, b, amount))
+}
+
+pub fn on_accent_color(accent: [u8; 3]) -> Color32 {
+    let max_c = accent[0].max(accent[1]).max(accent[2]) as f32 / 255.0;
+    if max_c > 0.62 {
+        Color32::from_rgb(0x32, 0x15, 0x23)
+    } else {
+        Color32::WHITE
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedTheme {
+    pub background: Color32,
+    pub surface: Color32,
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub accent_disabled: Color32,
+    pub on_accent: Color32,
+    pub on_accent_disabled: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub raised: Color32,
+    pub raised_hover: Color32,
+    pub raised_disabled: Color32,
+    pub selected: Color32,
+    pub selected_disabled: Color32,
+    pub mod_list_bg: Color32,
+    pub mod_icon_bg: Color32,
+    pub scroll_thumb: Color32,
+    pub track_idle: Color32,
+}
+
+impl ResolvedTheme {
+    pub fn from_palette(p: &ThemePalette) -> Self {
+        let selected_rgb = mix_rgb(p.surface, p.accent, 0.30);
+        let raised_rgb = mix_rgb(p.surface, p.text, 0.12);
+        let on_acc = on_accent_color(p.accent);
+        Self {
+            background: rgb_color(p.background),
+            surface: rgb_color(p.surface),
+            accent: rgb_color(p.accent),
+            accent_hover: mix(p.accent, [255, 255, 255], 0.18),
+            accent_disabled: mix(p.surface, p.accent, 0.40),
+            on_accent: on_acc,
+            on_accent_disabled: mix(p.surface, [on_acc.r(), on_acc.g(), on_acc.b()], 0.70),
+            text: rgb_color(p.text),
+            muted: mix(p.text, p.surface, 0.35),
+            raised: rgb_color(raised_rgb),
+            raised_hover: mix(raised_rgb, p.text, 0.08),
+            raised_disabled: mix(p.surface, raised_rgb, 0.55),
+            selected: rgb_color(selected_rgb),
+            selected_disabled: mix(p.surface, selected_rgb, 0.40),
+            mod_list_bg: mix(p.surface, raised_rgb, 0.55),
+            mod_icon_bg: mix(p.surface, selected_rgb, 0.55),
+            scroll_thumb: mix(selected_rgb, p.accent, 0.35),
+            track_idle: mix(p.background, raised_rgb, 0.25),
+        }
+    }
+
+    pub fn apply(&self, ctx: &egui::Context) {
+        let mut style = Style::default();
+        let mut visuals = Visuals::dark();
+
+        visuals.override_text_color = Some(self.text);
+        visuals.window_fill = self.surface;
+        visuals.panel_fill = Color32::TRANSPARENT;
+        visuals.extreme_bg_color = self.raised;
+        visuals.faint_bg_color = self.raised;
+        visuals.selection.bg_fill = self.selected;
+        visuals.selection.stroke = Stroke::new(1.5_f32, self.accent);
+
+        visuals.widgets.noninteractive.bg_fill = self.surface;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text);
+        visuals.widgets.noninteractive.rounding = egui::Rounding::same(10.0);
+
+        visuals.widgets.inactive.bg_fill = self.raised;
+        visuals.widgets.inactive.weak_bg_fill = self.raised;
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.scroll_thumb);
+        visuals.widgets.inactive.rounding = egui::Rounding::same(10.0);
+
+        visuals.widgets.hovered.bg_fill = self.selected;
+        visuals.widgets.hovered.weak_bg_fill = self.selected;
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.accent);
+        visuals.widgets.hovered.rounding = egui::Rounding::same(10.0);
+
+        visuals.widgets.active.bg_fill = self.selected;
+        visuals.widgets.active.weak_bg_fill = self.selected;
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, self.accent);
+        visuals.widgets.active.rounding = egui::Rounding::same(10.0);
+
+        visuals.window_rounding = egui::Rounding::same(16.0);
+        visuals.window_stroke = Stroke::NONE;
+        visuals.popup_shadow = egui::Shadow {
+            offset: egui::vec2(0.0, 4.0),
+            blur: 12.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(90),
+        };
+
+        style.visuals = visuals;
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.spacing.scroll = ScrollStyle {
+            floating: true,
+            bar_width: 7.0,
+            handle_min_length: 24.0,
+            bar_inner_margin: 3.0,
+            bar_outer_margin: 2.0,
+            floating_width: 7.0,
+            floating_allocated_width: 11.0,
+            dormant_background_opacity: 0.0,
+            active_background_opacity: 0.0,
+            interact_background_opacity: 0.0,
+            dormant_handle_opacity: 0.85,
+            active_handle_opacity: 1.0,
+            interact_handle_opacity: 1.0,
+            ..ScrollStyle::floating()
+        };
+        ctx.set_style(style);
+    }
+}

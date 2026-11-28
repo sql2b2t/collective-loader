@@ -57,3 +57,8 @@
 
 .java-selector { -fx-padding: 0 10; -fx-pref-height: 34; -fx-min-height: 34; -fx-max-height: 34; }
 .java-selector > .list-cell { -fx-padding: 5 10; }
+.motion-toggle { -fx-text-fill: #dfcdd9; -fx-padding: 7 0; }
+.motion-toggle .box { -fx-background-color: #38303a; -fx-border-color: #8e7b88; -fx-border-radius: 4; -fx-background-radius: 4; }
+.motion-toggle:selected .box { -fx-background-color: #f4b3ce; -fx-border-color: #f4b3ce; }
+.motion-toggle:selected .mark { -fx-background-color: #4a2538; }
+.motion-toggle:focused .box { -fx-border-color: #f4b3ce; -fx-border-width: 2; }

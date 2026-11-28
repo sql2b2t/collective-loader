@@ -12,63 +12,42 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: Linux-x64
-            fx: linux
           - os: ubuntu-24.04-arm
             platform: Linux-arm64
-            fx: linux-aarch64
           - os: windows-latest
             platform: Windows-x64
-            fx: win
           - os: macos-15-intel
             platform: macOS-x64
-            fx: mac
           - os: macos-latest
             platform: macOS-arm64
-            fx: mac-aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '25'
-      - name: Install Kotlin
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test and build
         shell: bash
         run: |
-          curl -fL https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip -o "$RUNNER_TEMP/kotlin.zip"
-          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP/kotlin"
-          echo "$RUNNER_TEMP/kotlin/kotlinc/bin" >> "$GITHUB_PATH"
-      - name: Build
-        shell: bash
-        run: |
-          if [[ "${{ matrix.fx }}" == linux-aarch64 ]]; then
-            mkdir -p lib/javafx/linux-aarch64
-            for module in base graphics controls fxml; do
-              curl -fL "https://repo.maven.apache.org/maven2/org/openjfx/javafx-$module/25/javafx-$module-25-linux-aarch64.jar" -o "lib/javafx/linux-aarch64/javafx-$module-21.0.7-linux-aarch64.jar"
-            done
-          fi
+          cargo test --locked
+          cargo build --release --locked
           if [[ "$RUNNER_OS" == Windows ]]; then
-            cmd //c build.bat
+            ./target/release/collective-launcher.exe --self-test
           else
-            cp_compile=$(printf '%s:' lib/javafx/${{ matrix.fx }}/*.jar)
-            kotlinc src/*.kt -cp "${cp_compile}lib/gson-2.13.1.jar" -include-runtime -d launcher.jar
-            java -cp "launcher.jar:lib/gson-2.13.1.jar:lib/javafx/${{ matrix.fx }}/*" MainKt --self-test
+            ./target/release/collective-launcher --self-test
           fi
       - name: Package
         shell: bash
         run: |
-          mkdir -p build/Collective/lib/javafx
-          cp launcher.jar README.md start.* build/Collective/
-          cp -R ui client-jars lib/imageio build/Collective/
-          mv build/Collective/imageio build/Collective/lib/
-          cp lib/gson-2.13.1.jar build/Collective/lib/
-          cp -R lib/javafx/${{ matrix.fx }} build/Collective/lib/javafx/
-          cd build
+          mkdir -p build/Collective
+          cp README.md README.txt build/Collective/
+          cp -R client-jars build/Collective/
           if [[ "$RUNNER_OS" == Windows ]]; then
-            7z a Collective-${{ matrix.platform }}.zip Collective
+            cp target/release/collective-launcher.exe start.bat build/Collective/
+            (cd build && 7z a Collective-${{ matrix.platform }}.zip Collective)
           else
-            chmod +x Collective/start.sh Collective/start.command
-            tar czf Collective-${{ matrix.platform }}.tar.gz Collective
+            cp target/release/collective-launcher start.sh start.command build/Collective/
+            chmod +x build/Collective/collective-launcher build/Collective/start.sh build/Collective/start.command
+            tar -czf build/Collective-${{ matrix.platform }}.tar.gz -C build Collective
           fi
       - name: Linux distribution packages
         if: runner.os == 'Linux'
@@ -78,15 +57,19 @@ jobs:
           sudo apt-get install -y rpm ruby ruby-dev build-essential
           sudo gem install fpm --no-document
           arch=$(dpkg --print-architecture)
+          ver="${GITHUB_REF_NAME#v}"
+          if [[ -z "$ver" || "$ver" == "$GITHUB_REF_NAME" ]]; then
+            ver="1.1.0"
+          fi
           mkdir -p build/root/opt/collective-loader build/root/usr/bin build/root/usr/share/applications build/root/usr/share/icons/hicolor/256x256/apps
           cp -R build/Collective/. build/root/opt/collective-loader/
           printf '#!/bin/sh\nexec /opt/collective-loader/start.sh "$@"\n' > build/root/usr/bin/collective-loader
           chmod 755 build/root/usr/bin/collective-loader
           cp ui/icon.png build/root/usr/share/icons/hicolor/256x256/apps/collective-loader.png
           printf '[Desktop Entry]\nType=Application\nName=Collective Loader\nExec=collective-loader\nIcon=collective-loader\nTerminal=false\nCategories=Game;\n' > build/root/usr/share/applications/collective-loader.desktop
-          fpm -s dir -t deb -n collective-loader -v 1.0.1 -a "$arch" --description 'Collective Client loader' --maintainer sql2b2t --depends java25-runtime -C build/root -p build/Collective-${{ matrix.platform }}.deb .
+          fpm -s dir -t deb -n collective-loader -v "$ver" -a "$arch" --description 'Collective Client loader' --maintainer sql2b2t -C build/root -p build/Collective-${{ matrix.platform }}.deb .
           rpmarch=x86_64; [[ "$arch" == arm64 ]] && rpmarch=aarch64
-          fpm -s dir -t rpm -n collective-loader -v 1.0.1 -a "$rpmarch" --description 'Collective Client loader' --maintainer sql2b2t --depends 'java >= 25' -C build/root -p build/Collective-${{ matrix.platform }}.rpm .
+          fpm -s dir -t rpm -n collective-loader -v "$ver" -a "$rpmarch" --description 'Collective Client loader' --maintainer sql2b2t -C build/root -p build/Collective-${{ matrix.platform }}.rpm .
       - uses: actions/upload-artifact@v4
         with:
           name: Collective-${{ matrix.platform }}
@@ -101,5 +84,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes 'Collective Loader: Windows, Linux, macOS.' || true
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes 'Collective Loader' || true
           gh release upload "$GITHUB_REF_NAME" build/Collective-${{ matrix.platform }}.* --clobber

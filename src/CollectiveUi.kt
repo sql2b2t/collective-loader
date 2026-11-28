@@ -28,6 +28,7 @@ object CollectiveUi {
     @Volatile var controller: CollectiveController? = null
     fun start() {
         if (Files.isRegularFile(settingsFile)) runCatching { Files.newInputStream(settingsFile).use { props.load(it) } }
+        UiMotion.setReducedMotion(props.getProperty("reduceMotion", "false").toBoolean())
         Platform.startup {
             stage = Stage(StageStyle.TRANSPARENT)
             stage.title = "Collective"
@@ -75,6 +76,7 @@ object CollectiveUi {
         }
     }
     fun test() {
+        UiMotion.setReducedMotion(true)
         Platform.startup {
             Platform.runLater {
                 try {
@@ -85,6 +87,7 @@ object CollectiveUi {
                         if (page == "install") { check(c.products?.items?.size == 3); check(!c.install!!.isDisable) }
                         if (page == "settings") {
                             check(c.servers != null)
+                            check(stage.scene.lookup("#reduce-motion") is CheckBox)
                             @Suppress("UNCHECKED_CAST") val selector=stage.scene.lookup("#java-mode") as ComboBox<String>
                             val path=stage.scene.lookup("#java-path") as TextField
                             selector.value="Своя Java";check(!path.isDisable)
@@ -92,7 +95,16 @@ object CollectiveUi {
                         }
                         stage.show()
                         stage.scene.root.applyCss(); stage.scene.root.layout()
-                        if (page == "install") { c.products!!.show(); check(c.products!!.isShowing); c.products!!.hide() }
+                        if (page == "install") {
+                            c.products!!.show(); check(c.products!!.isShowing); c.products!!.hide()
+                            val input=checkNotNull(c.pathField)
+                            UiMotion.setReducedMotion(false)
+                            input.requestFocus()
+                            input.text=input.text+"x"
+                            check(input.effect is javafx.scene.effect.DropShadow) { "Typing feedback was not applied" }
+                            UiMotion.setReducedMotion(true)
+                            check(input.effect==null) { "Reduced motion did not clear typing feedback" }
+                        }
                         if (page == "mods") {
                             check(c.modVersion!!.items.size==3); c.modVersion!!.show(); check(c.modVersion!!.isShowing); c.modVersion!!.hide()
                             if (System.getProperty("collective.test.mock") == "true") {
@@ -116,7 +128,6 @@ object CollectiveUi {
     }
     fun save() { Files.createDirectories(settingsFile.parent); Files.newOutputStream(settingsFile).use { props.store(it, "Collective") } }
     fun show(page: String) {
-        AnimatedTree.stop()
         val url = Paths.get("ui", "collective-$page.fxml").toUri().toURL()
         val loader = FXMLLoader(url)
         val root = loader.load<Parent>()
@@ -181,8 +192,11 @@ class CollectiveController {
     private var javaInput: TextField? = null
     private var javaMode: ComboBox<String>? = null
     private var javaBrowse: Button? = null
+    private var reduceMotionToggle: CheckBox? = null
 
     @FXML fun initialize() {
+        val accent = ThemeManager.color(ThemeManager.palette(CollectiveUi.props).accent)
+        listOfNotNull(pathField, modQuery).forEach { UiMotion.bindTyping(it, accent) }
         installTab.setOnAction { CollectiveUi.show("install") }
         settingsTab.setOnAction { CollectiveUi.show("settings") }
         modsTab?.setOnAction {
@@ -209,14 +223,14 @@ class CollectiveController {
             grid.children.remove(old)
             val oldLabel = grid.children.filterIsInstance<Label>().firstOrNull()
             oldLabel?.text = "Ник"
-            nameInput = TextField(CollectiveUi.props.getProperty("username", "Player")).also { it.styleClass.add("text-box"); grid.add(it, 1, 0) }
+            nameInput = TextField(CollectiveUi.props.getProperty("username", "Player")).also { it.styleClass.add("text-box"); UiMotion.bindTyping(it, accent); grid.add(it, 1, 0) }
             val autoLabel="Автопоиск"; val customLabel="Своя Java"
             javaMode=ComboBox<String>().also { box ->
                 box.id="java-mode";box.items.setAll(autoLabel,customLabel)
                 box.value=if(CollectiveUi.props.getProperty("javaMode","auto")=="custom") customLabel else autoLabel
                 box.maxWidth=Double.MAX_VALUE;box.styleClass.add("java-selector");grid.add(box,1,1)
             }
-            javaInput=TextField(CollectiveUi.props.getProperty("java", "")).also { it.id="java-path";it.promptText="Путь к java";it.styleClass.add("text-box");grid.add(it,1,2) }
+            javaInput=TextField(CollectiveUi.props.getProperty("java", "")).also { it.id="java-path";it.promptText="Путь к java";it.styleClass.add("text-box");UiMotion.bindTyping(it, accent);grid.add(it,1,2) }
             val javaLabel=Label("Java");val pathLabel=Label("Путь");listOf(javaLabel,pathLabel).forEach { it.styleClass.add("field-label") }
             grid.add(javaLabel,0,1);grid.add(pathLabel,0,2)
             javaBrowse=Button("…").also { choose ->
@@ -235,7 +249,18 @@ class CollectiveController {
                 grid.add(Label(listOf("Фон","Панель","Акцент","Текст")[index]).apply { styleClass.add("field-label") },0,index+4);grid.add(picker,1,index+4)
                 picker.setOnAction { CollectiveUi.props.setProperty("theme.$key",ThemeManager.hex(picker.value));CollectiveUi.props.setProperty("theme",ThemeManager.CUSTOM);theme.value=ThemeManager.CUSTOM;CollectiveUi.save();ThemeManager.apply(CollectiveUi.stage.scene,CollectiveUi.props) }
             }
-            val clientId=TextField(CollectiveUi.props.getProperty("microsoft.clientId","")).apply { promptText="Microsoft Application Client ID";styleClass.add("text-box") }
+            reduceMotionToggle=CheckBox("Уменьшить движение").apply {
+                id="reduce-motion"
+                isSelected=UiMotion.reduceMotion
+                styleClass.add("motion-toggle")
+                grid.add(this,0,11,3,1)
+                setOnAction {
+                    UiMotion.setReducedMotion(isSelected)
+                    CollectiveUi.props.setProperty("reduceMotion",isSelected.toString())
+                    runCatching { CollectiveUi.save() }.onFailure { CollectiveUi.error(it.message ?: "Не удалось сохранить настройку") }
+                }
+            }
+            val clientId=TextField(CollectiveUi.props.getProperty("microsoft.clientId","")).apply { promptText="Microsoft Application Client ID";styleClass.add("text-box");UiMotion.bindTyping(this, accent) }
             grid.add(clientId,0,8,3,1)
             val login=Button("Войти через Microsoft").apply { styleClass.add("tonal-button") };grid.add(login,0,9,3,1)
             login.setOnAction {
@@ -252,7 +277,7 @@ class CollectiveController {
     fun refresh() {
         welcomer.text = CollectiveUi.status
         welcomer.tooltip = Tooltip(CollectiveUi.status)
-        progressBar.progress = if (CollectiveUi.busy) ProgressBar.INDETERMINATE_PROGRESS else 0.0
+        progressBar.progress = if (CollectiveUi.busy && !UiMotion.reduceMotion) ProgressBar.INDETERMINATE_PROGRESS else 0.0
         progressBar.isDisable = !CollectiveUi.busy
         install?.isDisable = CollectiveUi.busy
     }
@@ -297,6 +322,7 @@ class CollectiveController {
         val mode=if(javaMode?.value=="Своя Java") "custom" else "auto"
         if(mode=="custom" && java.isEmpty()) { CollectiveUi.error("Выбери исполняемый файл Java."); return }
         CollectiveUi.props.setProperty("username", name); CollectiveUi.props.setProperty("java", java); CollectiveUi.props.setProperty("javaMode",mode); CollectiveUi.props.remove("clientJar")
+        reduceMotionToggle?.let { CollectiveUi.props.setProperty("reduceMotion",it.isSelected.toString()) }
         runCatching { CollectiveUi.save(); CollectiveUi.report("Настройки сохранены"); CollectiveUi.show("install") }.onFailure { CollectiveUi.error(it.message ?: "Ошибка сохранения") }
     }
     @FXML fun onInstall() {
@@ -312,7 +338,7 @@ class CollectiveController {
         try { CollectiveUi.save() } catch(e:Exception) { CollectiveUi.error(e.message ?: "Ошибка сохранения"); return }
         CollectiveUi.busy=true; CollectiveUi.report("Подготовка Minecraft $version")
         thread(isDaemon=true) {
-            try { CollectiveUi.report("Поиск Java ${target.java}…"); val selectedJava=if(javaMode=="custom") JavaLocator.custom(target.java,preferredJava) else JavaLocator.find(target.java); CollectiveUi.report("Java: $selectedJava"); run(target,root,user,selectedJava.toString(),client,CollectiveUi.session,CollectiveUi::report) }
+            try { CollectiveUi.report("Поиск Java ${target.java}…"); val selectedJava=if(javaMode=="custom") JavaLocator.custom(target.java,preferredJava) else JavaLocator.find(target.java); CollectiveUi.report("Java: $selectedJava"); run(target,root,user,selectedJava.toString(),client,CollectiveUi.session,CollectiveUi::report) { CollectiveUi.report("Minecraft запущен") } }
             catch(e:Exception) { val cause=e.cause ?: e; CollectiveUi.report("Ошибка запуска"); CollectiveUi.error(cause.message ?: cause.toString()) }
             finally { CollectiveUi.busy=false; Platform.runLater { CollectiveUi.controller?.refresh() } }
         }

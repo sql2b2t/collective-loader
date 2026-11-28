@@ -1,10 +1,20 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 cd /d "%~dp0"
-set "CP=lib\gson-2.13.1.jar"
-for %%f in (lib\imageio\*.jar lib\javafx\win\*.jar) do set "CP=!CP!;%%f"
-call kotlinc src\Main.kt src\CollectiveUi.kt src\Modrinth.kt src\ModResultCell.kt src\JavaLocator.kt src\AnimatedTree.kt src\MicrosoftAuth.kt src\ThemeManager.kt -cp "!CP!" -include-runtime -d launcher.new.jar
+
+cargo test --offline
 if errorlevel 1 exit /b 1
-java -cp "launcher.new.jar;!CP!" MainKt --self-test
+
+cargo build --release --offline
 if errorlevel 1 exit /b 1
-move /y launcher.new.jar launcher.jar >nul
+
+target\release\collective-launcher.exe --self-test
+if errorlevel 1 exit /b 1
+
+copy /y target\release\collective-launcher.exe collective-launcher.new.exe >nul
+if errorlevel 1 exit /b 1
+
+move /y collective-launcher.new.exe collective-launcher.exe >nul
+if errorlevel 1 exit /b 1
+
+echo Build OK: collective-launcher.exe

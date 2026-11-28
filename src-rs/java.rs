@@ -1,0 +1,492 @@
+use crate::config::default_root_dir;
+use crate::launcher::fetch_file;
+use crate::lock::with_install_lock;
+use flate2::read::GzDecoder;
+use regex::Regex;
+use reqwest::Client;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::env;
+use std::fs::{self, File};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tar::Archive;
+use zip::ZipArchive;
+
+fn executable_name() -> &'static str {
+    if cfg!(windows) {
+        "java.exe"
+    } else {
+        "java"
+    }
+}
+
+fn binary_in_home(home: &Path) -> PathBuf {
+    home.join("bin").join(executable_name())
+}
+
+pub fn runtime_root() -> PathBuf {
+    default_root_dir().join("runtime")
+}
+
+pub fn java_major(path: &Path) -> Option<u32> {
+    if !path.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+    }
+
+    let mut child = Command::new(path)
+        .arg("-version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let output = child.wait_with_output().ok()?;
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return parse_java_version(&text);
+            }
+            Ok(None) => {
+                if start.elapsed() > Duration::from_secs(5) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+pub fn parse_java_version(output: &str) -> Option<u32> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"version "(?:1\.)?(\d+)"#).expect("valid regex"));
+    re.captures(output)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+}
+
+pub fn custom(required: u32, path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Выбери исполняемый файл Java в настройках.".to_string());
+    }
+    let selected = normalize_abs(Path::new(trimmed));
+    let version = java_major(&selected).ok_or_else(|| {
+        format!(
+            "Не удалось запустить выбранную Java: {}",
+            selected.display()
+        )
+    })?;
+    if version < required {
+        return Err(format!(
+            "Для этой версии Minecraft нужна Java {required} или новее; выбрана Java {version}."
+        ));
+    }
+    Ok(selected)
+}
+
+pub fn find(required: u32, preferred: &str) -> Result<PathBuf, String> {
+    let mut candidates = BTreeSet::<PathBuf>::new();
+    let mut add = |p: PathBuf| {
+        candidates.insert(normalize_abs(&p));
+    };
+
+    let pref = preferred.trim();
+    if !pref.is_empty() {
+        let p = normalize_abs(Path::new(pref));
+        if java_major(&p).unwrap_or(0) >= required {
+            return Ok(p);
+        }
+    }
+
+    for var in [format!("JAVA{required}_HOME"), "JAVA_HOME".to_string()] {
+        if let Ok(val) = env::var(&var) {
+            if !val.trim().is_empty() {
+                add(binary_in_home(Path::new(val.trim())));
+            }
+        }
+    }
+
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            if !dir.as_os_str().is_empty() {
+                add(dir.join(executable_name()));
+            }
+        }
+    }
+
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut roots = vec![
+        runtime_root(),
+        home.join(".jdks"),
+        home.join(".sdkman/candidates/java"),
+        home.join(".local/share/mise/installs/java"),
+    ];
+
+    if cfg!(target_os = "macos") {
+        roots.push(PathBuf::from("/Library/Java/JavaVirtualMachines"));
+        roots.push(home.join("Library/Java/JavaVirtualMachines"));
+    } else if cfg!(windows) {
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(base) = env::var(var) {
+                let base = PathBuf::from(base);
+                for sub in [
+                    "Java",
+                    "Eclipse Adoptium",
+                    "Microsoft",
+                    "Zulu",
+                    "Programs/Eclipse Adoptium",
+                    "Programs/Microsoft",
+                    "Programs/Java",
+                ] {
+                    roots.push(base.join(sub));
+                }
+            }
+        }
+    } else {
+        roots.push(PathBuf::from("/usr/lib/jvm"));
+    }
+
+    for dir in roots {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten().take(100) {
+                let p = entry.path();
+                if p.is_dir() {
+                    add(binary_in_home(&p));
+                    if cfg!(target_os = "macos") {
+                        add(binary_in_home(&p.join("Contents/Home")));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut matching: Vec<(PathBuf, u32)> = candidates
+        .into_iter()
+        .filter_map(|p| java_major(&p).filter(|&v| v >= required).map(|v| (p, v)))
+        .collect();
+    matching.sort_by_key(|(_, v)| *v);
+
+    matching.into_iter().map(|(p, _)| p).next().ok_or_else(|| {
+        format!(
+            "Java {required} или новее не найдена. Установи JDK и укажи путь к {} в настройках.",
+            executable_name()
+        )
+    })
+}
+
+pub async fn find_or_download<F>(
+    required: u32,
+    preferred: &str,
+    mut report: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(&str) + Send,
+{
+    if let Ok(found) = find(required, preferred) {
+        return Ok(found);
+    }
+
+    report(&format!("Скачивание Java {required} (Adoptium)…"));
+    download_adoptium(required, &mut report).await
+}
+
+fn adoptium_os() -> Result<&'static str, String> {
+    if cfg!(windows) {
+        Ok("windows")
+    } else if cfg!(target_os = "macos") {
+        Ok("mac")
+    } else if cfg!(target_os = "linux") {
+        Ok("linux")
+    } else {
+        Err("Автозагрузка Java не поддерживается на этой ОС".to_string())
+    }
+}
+
+fn adoptium_arch() -> Result<&'static str, String> {
+    match env::consts::ARCH {
+        "x86_64" => Ok("x64"),
+        "aarch64" => Ok("aarch64"),
+        other => Err(format!(
+            "Автозагрузка Java не поддерживается для архитектуры {other}"
+        )),
+    }
+}
+
+async fn download_adoptium<F>(required: u32, report: &mut F) -> Result<PathBuf, String>
+where
+    F: FnMut(&str) + Send,
+{
+    let os = adoptium_os()?;
+    let arch = adoptium_arch()?;
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(300))
+        .user_agent("CollectiveRustLauncher/1.0")
+        .build()
+        .map_err(|e| format!("Ошибка HTTP-клиента для Java: {e}"))?;
+
+    let mut chosen: Option<(String, String, String)> = None;
+    for image_type in ["jre", "jdk"] {
+        let url = format!(
+            "https://api.adoptium.net/v3/assets/feature_releases/{required}/ga?architecture={arch}&heap_size=normal&image_type={image_type}&os={os}&page=0&page_size=1&vendor=eclipse"
+        );
+        let resp = match http.get(&url).send().await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(json) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(pkg) = json
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|rel| rel.get("binary"))
+            .and_then(|bin| bin.get("package"))
+        else {
+            continue;
+        };
+        let link = pkg["link"].as_str().unwrap_or("");
+        let checksum = pkg["checksum"].as_str().unwrap_or("");
+        let name = pkg["name"].as_str().unwrap_or("java-archive");
+        if link.starts_with("https://") && !checksum.is_empty() {
+            chosen = Some((link.to_string(), checksum.to_lowercase(), name.to_string()));
+            break;
+        }
+    }
+
+    let (link, sha256, archive_name) = chosen.ok_or_else(|| {
+        format!("Не удалось найти сборку Java {required} на Adoptium для {os}/{arch}")
+    })?;
+
+    let rt_dir = runtime_root();
+    let final_dir = rt_dir.join(format!("java-{required}"));
+    let archive_path = rt_dir.join(format!("download-{required}-{}", archive_name));
+    let extract_dir = rt_dir.join(format!(".extract-java-{required}-{}", std::process::id()));
+
+    report(&format!("Загрузка {archive_name}…"));
+    fetch_file(&http, &link, &archive_path, "", &sha256).await?;
+
+    report(&format!("Распаковка Java {required}…"));
+    let installed_bin = with_install_lock(&rt_dir, || {
+        // Re-check under lock in case another process already installed it.
+        if let Some(existing) = find_java_bin_in_dir(&final_dir, required) {
+            let _ = fs::remove_file(&archive_path);
+            return Ok(existing);
+        }
+
+        let _ = fs::remove_dir_all(&extract_dir);
+        fs::create_dir_all(&extract_dir)
+            .map_err(|e| format!("Не удалось создать папку распаковки Java: {e}"))?;
+
+        let extract_res = if archive_name.ends_with(".zip") {
+            extract_zip(&archive_path, &extract_dir)
+        } else {
+            extract_tar_gz(&archive_path, &extract_dir)
+        };
+        let _ = fs::remove_file(&archive_path);
+        if let Err(e) = extract_res {
+            let _ = fs::remove_dir_all(&extract_dir);
+            return Err(e);
+        }
+
+        let root_inside = find_extracted_java_root(&extract_dir).ok_or_else(|| {
+            let _ = fs::remove_dir_all(&extract_dir);
+            format!(
+                "В архиве Java {required} не найден бинарник {}",
+                executable_name()
+            )
+        })?;
+
+        let _ = fs::remove_dir_all(&final_dir);
+        if let Err(e) = fs::rename(&root_inside, &final_dir) {
+            let _ = fs::remove_dir_all(&extract_dir);
+            return Err(format!("Не удалось переместить Java {required}: {e}"));
+        }
+        let _ = fs::remove_dir_all(&extract_dir);
+
+        find_java_bin_in_dir(&final_dir, required)
+            .ok_or_else(|| format!("Не удалось проверить установленную Java {required}"))
+    })?;
+
+    Ok(installed_bin)
+}
+
+fn find_java_bin_in_dir(dir: &Path, required: u32) -> Option<PathBuf> {
+    let direct = binary_in_home(dir);
+    if java_major(&direct).unwrap_or(0) >= required {
+        return Some(direct);
+    }
+    let mac = binary_in_home(&dir.join("Contents/Home"));
+    if java_major(&mac).unwrap_or(0) >= required {
+        return Some(mac);
+    }
+    None
+}
+
+fn find_extracted_java_root(extract_dir: &Path) -> Option<PathBuf> {
+    if binary_in_home(extract_dir).is_file()
+        || binary_in_home(&extract_dir.join("Contents/Home")).is_file()
+    {
+        return Some(extract_dir.to_path_buf());
+    }
+    let entries = fs::read_dir(extract_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir()
+            && (binary_in_home(&p).is_file() || binary_in_home(&p.join("Contents/Home")).is_file())
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn safe_rel(rel: &Path) -> Result<PathBuf, String> {
+    let mut out = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => out.push(c),
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "Небезопасный путь в архиве Java: {}",
+                    rel.display()
+                ))
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let file =
+        File::open(archive_path).map_err(|e| format!("Не удалось открыть архив Java: {e}"))?;
+    let gz = GzDecoder::new(file);
+    let mut archive = Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Ошибка чтения tar.gz Java: {e}"))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("Ошибка записи tar.gz: {e}"))?;
+        let rel = entry
+            .path()
+            .map_err(|e| format!("Некорректный путь в архиве: {e}"))?
+            .into_owned();
+        let clean = safe_rel(&rel)?;
+        if clean.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dest.join(clean);
+        if entry.header().entry_type().is_symlink() {
+            if let Ok(Some(link_target)) = entry.link_name() {
+                if let Some(parent) = target.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::symlink(link_target, &target);
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = link_target;
+                }
+            }
+            continue;
+        }
+        if entry.header().entry_type().is_dir() {
+            fs::create_dir_all(&target).map_err(|e| format!("Ошибка создания папки Java: {e}"))?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Ошибка создания папки Java: {e}"))?;
+        }
+        entry
+            .unpack(&target)
+            .map_err(|e| format!("Ошибка распаковки файла Java: {e}"))?;
+    }
+    Ok(())
+}
+
+fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let file = File::open(archive_path).map_err(|e| format!("Не удалось открыть zip Java: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("Некорректный zip Java: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Ошибка чтения zip Java: {e}"))?;
+        let clean = safe_rel(Path::new(entry.name()))?;
+        if clean.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = dest.join(clean);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| format!("Ошибка создания папки Java: {e}"))?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Ошибка создания папки Java: {e}"))?;
+        }
+        let mut out_file =
+            File::create(&out_path).map_err(|e| format!("Ошибка создания файла Java: {e}"))?;
+        std::io::copy(&mut entry, &mut out_file)
+            .map_err(|e| format!("Ошибка записи файла Java: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn system_ram_mb() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if kb > 0 {
+                        return (kb / 1024).clamp(2048, 65536) as u32;
+                    }
+                }
+            }
+        }
+    }
+    16384
+}
+
+fn normalize_abs(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().unwrap_or_default().join(path)
+    }
+}

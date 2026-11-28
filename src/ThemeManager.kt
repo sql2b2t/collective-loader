@@ -85,6 +85,11 @@ object ThemeManager {
             .color-palette { -fx-background-color: ${p.surface}; -fx-background-radius: 16; -fx-padding: 12; }
             .color-palette .hyperlink { -fx-text-fill: ${p.accent}; }
             .color-palette .color-square:focused, .color-palette .color-square:hover { -fx-border-color: ${p.accent}; }
+            .motion-toggle { -fx-text-fill: $muted; }
+            .motion-toggle .box { -fx-background-color: $raised; -fx-border-color: $muted; }
+            .motion-toggle:selected .box { -fx-background-color: ${p.accent}; -fx-border-color: ${p.accent}; }
+            .motion-toggle:selected .mark { -fx-background-color: $onAccent; }
+            .motion-toggle:focused .box { -fx-border-color: ${p.accent}; }
         """.trimIndent()
         val previous = scene.root.properties["collective.theme.stylesheet"] as? String
         if (previous != null) scene.root.stylesheets.remove(previous)

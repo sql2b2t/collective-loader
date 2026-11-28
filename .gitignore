@@ -1,4 +1,11 @@
+target/
+collective-launcher
+collective-launcher.exe
+collective-launcher.new
+collective-launcher.new.exe
 launcher*.jar
+build/
+prototype/
+*.patch
 *.log
 .DS_Store
-build/
