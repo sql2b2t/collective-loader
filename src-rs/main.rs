@@ -85,6 +85,11 @@ fn main() {
                 java_path: &java_path,
                 client_jar: &client,
                 ram_mb: 3072,
+                gc_preset: "auto",
+                extra_jvm_args: "",
+                win_width: None,
+                win_height: None,
+                sync_shared: false,
             };
             if let Err(e) = rt.block_on(launcher::run_game(cfg, |msg| println!("{msg}"), || {})) {
                 eprintln!("{e}");
@@ -293,7 +298,8 @@ mod tests {
         std::fs::write(mods_dir.join("collective.jar"), b"builtin").unwrap();
         std::fs::write(mods_dir.join("sodium.jar"), b"user-mod").unwrap();
 
-        let items = modrinth::list_installed_mods(&root, "1.21.11").unwrap();
+        let items =
+            modrinth::list_installed_content(&root, "1.21.11", modrinth::ContentKind::Mod).unwrap();
         assert_eq!(items.len(), 2);
         let user_mod = items.iter().find(|m| m.filename == "sodium.jar").unwrap();
         assert!(!user_mod.managed);
@@ -310,7 +316,8 @@ mod tests {
         assert!(!now_enabled);
         assert!(mods_dir.join("sodium.jar.disabled").is_file());
 
-        let items2 = modrinth::list_installed_mods(&root, "1.21.11").unwrap();
+        let items2 =
+            modrinth::list_installed_content(&root, "1.21.11", modrinth::ContentKind::Mod).unwrap();
         let disabled_mod = items2
             .iter()
             .find(|m| m.filename == "sodium.jar.disabled")
@@ -662,13 +669,78 @@ mod tests {
         zw.write_all(b"PNGDATA").unwrap();
         zw.finish().unwrap();
 
-        let list = modrinth::list_installed_mods(&root, "1.21.11").unwrap();
+        let list =
+            modrinth::list_installed_content(&root, "1.21.11", modrinth::ContentKind::Mod).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].icon_entry.as_deref(), Some("assets/iconmod/64.png"));
         let bytes =
             modrinth::read_mod_icon_bytes(&list[0].path, list[0].icon_entry.as_deref().unwrap())
                 .unwrap();
         assert_eq!(bytes, b"PNGDATA");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_jvm_presets_log_tail_version_and_shared_sync() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        assert_eq!(
+            launcher::split_cli_args(" -XX:+UseG1GC   \"-Dfoo=bar baz\"  -Dx=1 "),
+            vec!["-XX:+UseG1GC", "-Dfoo=bar baz", "-Dx=1"]
+        );
+        assert_eq!(launcher::gc_preset_flags("ZGC"), &["-XX:+UseZGC"]);
+        assert!(launcher::gc_preset_flags("Авто").is_empty());
+        assert!(launcher::is_newer_version("v1.2.0", "1.1.0"));
+        assert!(!launcher::is_newer_version("v1.1.0", "1.1.0"));
+        assert!(!launcher::is_newer_version("v1.0.9", "1.1.0"));
+
+        let root = env::temp_dir().join(format!("collective-extras-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let g1 = root.join("1.21.4");
+        let g2 = root.join("1.21.11");
+        std::fs::create_dir_all(&g1).unwrap();
+        std::fs::create_dir_all(&g2).unwrap();
+
+        let log_file = g1.join("game.log");
+        let lines: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&log_file, lines).unwrap();
+        let tail = launcher::read_log_tail(&log_file, 5);
+        assert_eq!(tail, "line 36\nline 37\nline 38\nline 39\nline 40");
+
+        std::fs::write(g1.join("options.txt"), "fov:90\n").unwrap();
+        let shader_zip = g1.join("shaderpacks").join("testshader.zip");
+        std::fs::create_dir_all(shader_zip.parent().unwrap()).unwrap();
+        {
+            let f = std::fs::File::create(&shader_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("pack.png", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"SHADERICON").unwrap();
+            zw.finish().unwrap();
+        }
+        launcher::sync_shared_after_exit(&root, &g1);
+        launcher::sync_shared_before_launch(&root, &g2);
+        assert_eq!(
+            std::fs::read_to_string(g2.join("options.txt")).unwrap(),
+            "fov:90\n"
+        );
+        assert!(g2.join("shaderpacks").join("testshader.zip").is_file());
+
+        let shaders =
+            modrinth::list_installed_content(&root, "1.21.11", modrinth::ContentKind::Shader)
+                .unwrap();
+        assert_eq!(shaders.len(), 1);
+        assert_eq!(shaders[0].icon_entry.as_deref(), Some("pack.png"));
+        assert!(
+            modrinth::search_facets(modrinth::ContentKind::Shader, "1.21.11")
+                .contains("project_type:shader")
+        );
+        assert!(
+            modrinth::search_facets(modrinth::ContentKind::ResourcePack, "26.2")
+                .contains("project_type:resourcepack")
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

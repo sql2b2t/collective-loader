@@ -1,5 +1,5 @@
 use crate::config::default_root_dir;
-use crate::launcher::fetch_file;
+use crate::launcher::fetch_file_with_progress;
 use crate::lock::with_install_lock;
 use flate2::read::GzDecoder;
 use regex::Regex;
@@ -208,20 +208,22 @@ pub fn find(required: u32, preferred: &str) -> Result<PathBuf, String> {
     })
 }
 
-pub async fn find_or_download<F>(
+pub async fn find_or_download_with_progress<F, P>(
     required: u32,
     preferred: &str,
     mut report: F,
+    on_progress: P,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(&str) + Send,
+    P: FnMut(Option<f32>) + Send,
 {
     if let Ok(found) = find(required, preferred) {
         return Ok(found);
     }
 
     report(&format!("Скачивание Java {required} (Adoptium)…"));
-    download_adoptium(required, &mut report).await
+    download_adoptium(required, &mut report, on_progress).await
 }
 
 fn adoptium_os() -> Result<&'static str, String> {
@@ -246,9 +248,14 @@ fn adoptium_arch() -> Result<&'static str, String> {
     }
 }
 
-async fn download_adoptium<F>(required: u32, report: &mut F) -> Result<PathBuf, String>
+async fn download_adoptium<F, P>(
+    required: u32,
+    report: &mut F,
+    mut on_progress: P,
+) -> Result<PathBuf, String>
 where
     F: FnMut(&str) + Send,
+    P: FnMut(Option<f32>) + Send,
 {
     let os = adoptium_os()?;
     let arch = adoptium_arch()?;
@@ -301,7 +308,22 @@ where
     let extract_dir = rt_dir.join(format!(".extract-java-{required}-{}", std::process::id()));
 
     report(&format!("Загрузка {archive_name}…"));
-    fetch_file(&http, &link, &archive_path, "", &sha256).await?;
+    fetch_file_with_progress(&http, &link, &archive_path, "", &sha256, |got, total| {
+        let got_mb = got as f64 / (1024.0 * 1024.0);
+        if let Some(tot) = total.filter(|&t| t > 0) {
+            let pct = ((got as f64 / tot as f64) * 100.0).min(100.0);
+            let tot_mb = tot as f64 / (1024.0 * 1024.0);
+            on_progress(Some((pct as f32) / 100.0));
+            report(&format!(
+                "Java {required}: {got_mb:.1} / {tot_mb:.1} МБ ({pct:.0}%)"
+            ));
+        } else {
+            on_progress(None);
+            report(&format!("Java {required}: {got_mb:.1} МБ"));
+        }
+    })
+    .await?;
+    on_progress(None);
 
     report(&format!("Распаковка Java {required}…"));
     let installed_bin = with_install_lock(&rt_dir, || {

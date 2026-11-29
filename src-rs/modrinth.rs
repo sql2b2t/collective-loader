@@ -15,6 +15,39 @@ use std::time::Duration;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContentKind {
+    Mod,
+    Shader,
+    ResourcePack,
+}
+
+impl ContentKind {
+    pub fn folder_name(self) -> &'static str {
+        match self {
+            Self::Mod => "mods",
+            Self::Shader => "shaderpacks",
+            Self::ResourcePack => "resourcepacks",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mod => "Моды",
+            Self::Shader => "Шейдеры",
+            Self::ResourcePack => "Ресурспаки",
+        }
+    }
+
+    pub fn install_button(self) -> &'static str {
+        match self {
+            Self::Mod => "Установить мод",
+            Self::Shader => "Установить шейдер",
+            Self::ResourcePack => "Установить пак",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ModEntry {
     pub id: String,
@@ -98,12 +131,33 @@ async fn get_json(http: &Client, path: &str) -> Result<Value, String> {
         .map_err(|e| format!("Modrinth JSON ошибка: {e}"))
 }
 
+pub fn search_facets(kind: ContentKind, mc: &str) -> String {
+    match kind {
+        ContentKind::Mod => {
+            format!("[[\"project_type:mod\"],[\"categories:fabric\"],[\"versions:{mc}\"]]")
+        }
+        ContentKind::Shader => format!("[[\"project_type:shader\"],[\"versions:{mc}\"]]"),
+        ContentKind::ResourcePack => {
+            format!("[[\"project_type:resourcepack\"],[\"versions:{mc}\"]]")
+        }
+    }
+}
+
 pub async fn search(query: &str, mc: &str, offset: usize) -> Result<Vec<ModEntry>, String> {
+    search_content(ContentKind::Mod, query, mc, offset).await
+}
+
+pub async fn search_content(
+    kind: ContentKind,
+    query: &str,
+    mc: &str,
+    offset: usize,
+) -> Result<Vec<ModEntry>, String> {
     if find_target(mc).is_none() {
         return Err(format!("Неподдерживаемая версия Minecraft: {mc}"));
     }
     let http = modrinth_http()?;
-    let facets = format!("[[\"project_type:mod\"],[\"categories:fabric\"],[\"versions:{mc}\"]]");
+    let facets = search_facets(kind, mc);
     let path = format!(
         "/search?query={}&facets={}&limit=40&offset={offset}",
         urlencoding::encode(query),
@@ -116,7 +170,9 @@ pub async fn search(query: &str, mc: &str, offset: usize) -> Result<Vec<ModEntry
 
     let results = hits
         .iter()
-        .filter(|item| item["client_side"].as_str() != Some("unsupported"))
+        .filter(|item| {
+            kind != ContentKind::Mod || item["client_side"].as_str() != Some("unsupported")
+        })
         .map(|item| ModEntry {
             id: item["project_id"].as_str().unwrap_or("").to_string(),
             title: item["title"].as_str().unwrap_or("").to_string(),
@@ -280,6 +336,123 @@ where
     }
 
     Ok(planned)
+}
+
+pub async fn install_content<F>(
+    kind: ContentKind,
+    project: &str,
+    mc: &str,
+    root: &Path,
+    mut report: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) + Send,
+{
+    if kind == ContentKind::Mod {
+        return install(project, mc, root, report).await;
+    }
+    if find_target(mc).is_none() {
+        return Err(format!("Неподдерживаемая версия Minecraft: {mc}"));
+    }
+    if !id_re().is_match(project) {
+        return Err("Некорректный ID проекта Modrinth".to_string());
+    }
+
+    let http = modrinth_http()?;
+    let gvs_raw = format!("[\"{mc}\"]");
+    let gvs = urlencoding::encode(&gvs_raw);
+    let filtered = get_json(
+        &http,
+        &format!(
+            "/project/{}/version?game_versions={gvs}",
+            urlencoding::encode(project)
+        ),
+    )
+    .await?;
+    let mut versions = filtered.as_array().cloned().unwrap_or_default();
+    if versions.is_empty() {
+        let all = get_json(
+            &http,
+            &format!("/project/{}/version", urlencoding::encode(project)),
+        )
+        .await?;
+        versions = all.as_array().cloned().unwrap_or_default();
+    }
+    let chosen = versions
+        .iter()
+        .find(|v| v["version_type"].as_str() == Some("release"))
+        .or_else(|| versions.first())
+        .ok_or_else(|| format!("Нет доступной версии файла для {project}"))?;
+
+    let files = chosen["files"]
+        .as_array()
+        .ok_or("У версии отсутствуют файлы")?;
+    let primary = files
+        .iter()
+        .find(|f| f["primary"].as_bool() == Some(true))
+        .or_else(|| files.first())
+        .ok_or("У версии отсутствуют файлы")?;
+
+    let raw_name = primary["filename"].as_str().ok_or("Нет имени файла")?;
+    let filename = Path::new(raw_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('.') && !s.contains('/') && !s.contains('\\'))
+        .ok_or_else(|| format!("Некорректное имя файла: {raw_name}"))?
+        .to_string();
+    let url = primary["url"].as_str().ok_or("Нет URL файла")?;
+    if !url.starts_with("https://") {
+        return Err(format!("Недопустимый URL: {url}"));
+    }
+    let sha512 = primary["hashes"]["sha512"]
+        .as_str()
+        .filter(|s| sha512_re().is_match(s))
+        .ok_or_else(|| format!("Нет SHA-512 для {filename}"))?
+        .to_lowercase();
+    let title = chosen["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&filename)
+        .to_string();
+
+    let target_dir = root.join(mc).join(kind.folder_name());
+    with_install_lock_async(root, || async {
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Не удалось создать папку {}: {e}", target_dir.display()))?;
+        let dest = target_dir.join(&filename);
+        if dest.is_file() && sha512_file(&dest).ok().as_deref() == Some(sha512.as_str()) {
+            report("Файл уже установлен");
+            return Ok(());
+        }
+        if dest.exists() {
+            return Err(format!(
+                "Файл {filename} уже существует и отличается; удали или переименуй вручную"
+            ));
+        }
+
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staging_dir = target_dir.join(format!(".modrinth-pack-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&staging_dir)
+            .map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
+        let _staging_guard = TempDirGuard::new(staging_dir.clone());
+
+        report(&format!("Загрузка: {title}"));
+        let staged = staging_dir.join(&filename);
+        fetch_file(&http, url, &staged, "", "").await?;
+        let actual = sha512_file(&staged)?;
+        if actual != sha512 {
+            return Err(format!("Контрольная сумма не совпала: {filename}"));
+        }
+        if dest.exists() {
+            return Err(format!("Файл {filename} уже существует"));
+        }
+        fs::rename(&staged, &dest)
+            .map_err(|e| format!("Не удалось переместить {filename}: {e}"))?;
+        report(&format!("Установлено: {title}"));
+        Ok(())
+    })
+    .await
 }
 
 pub async fn install<F>(project: &str, mc: &str, root: &Path, mut report: F) -> Result<(), String>
@@ -552,8 +725,22 @@ pub fn read_mod_icon_bytes(jar_path: &Path, entry_name: &str) -> Option<Vec<u8>>
     Some(buf)
 }
 
-pub fn list_installed_mods(root: &Path, mc: &str) -> Result<Vec<InstalledMod>, String> {
-    let dir = root.join(mc).join("mods");
+fn pack_has_icon(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    if archive.by_name("pack.png").is_ok() {
+        Some("pack.png".to_string())
+    } else {
+        None
+    }
+}
+
+pub fn list_installed_content(
+    root: &Path,
+    mc: &str,
+    kind: ContentKind,
+) -> Result<Vec<InstalledMod>, String> {
+    let dir = root.join(mc).join(kind.folder_name());
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -571,36 +758,65 @@ pub fn list_installed_mods(root: &Path, mc: &str) -> Result<Vec<InstalledMod>, S
             continue;
         };
         let lower = fname.to_lowercase();
-        let enabled = if lower.ends_with(".jar") {
+        let ext = if kind == ContentKind::Mod {
+            ".jar"
+        } else {
+            ".zip"
+        };
+        let ext_dis = if kind == ContentKind::Mod {
+            ".jar.disabled"
+        } else {
+            ".zip.disabled"
+        };
+        let enabled = if lower.ends_with(ext) {
             true
-        } else if lower.ends_with(".jar.disabled") {
+        } else if lower.ends_with(ext_dis) {
             false
         } else {
             continue;
         };
-        let (mod_id, meta_name, version, icon_entry) = read_fabric_meta(&path);
-        let base_lower = lower.strip_suffix(".disabled").unwrap_or(&lower);
-        let is_managed = managed.contains_key(base_lower)
-            || (!mod_id.is_empty() && reserved.contains(mod_id.to_lowercase().as_str()));
-        let display_name = if meta_name.is_empty() {
-            fname
+        if kind == ContentKind::Mod {
+            let (mod_id, meta_name, version, icon_entry) = read_fabric_meta(&path);
+            let base_lower = lower.strip_suffix(".disabled").unwrap_or(&lower);
+            let is_managed = managed.contains_key(base_lower)
+                || (!mod_id.is_empty() && reserved.contains(mod_id.to_lowercase().as_str()));
+            let display_name = if meta_name.is_empty() {
+                fname
+                    .strip_suffix(".disabled")
+                    .unwrap_or(fname)
+                    .strip_suffix(".jar")
+                    .unwrap_or(fname)
+                    .to_string()
+            } else {
+                meta_name
+            };
+            mods.push(InstalledMod {
+                filename: fname.to_string(),
+                path,
+                name: display_name,
+                version,
+                icon_entry,
+                enabled,
+                managed: is_managed,
+            });
+        } else {
+            let display_name = fname
                 .strip_suffix(".disabled")
                 .unwrap_or(fname)
-                .strip_suffix(".jar")
+                .strip_suffix(".zip")
                 .unwrap_or(fname)
-                .to_string()
-        } else {
-            meta_name
-        };
-        mods.push(InstalledMod {
-            filename: fname.to_string(),
-            path,
-            name: display_name,
-            version,
-            icon_entry,
-            enabled,
-            managed: is_managed,
-        });
+                .to_string();
+            let icon_entry = pack_has_icon(&path);
+            mods.push(InstalledMod {
+                filename: fname.to_string(),
+                path,
+                name: display_name,
+                version: String::new(),
+                icon_entry,
+                enabled,
+                managed: false,
+            });
+        }
     }
     mods.sort_by(|a, b| {
         a.managed

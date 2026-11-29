@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
 static FETCH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -29,6 +29,11 @@ pub struct LaunchConfig<'a> {
     pub java_path: &'a Path,
     pub client_jar: &'a Path,
     pub ram_mb: u32,
+    pub gc_preset: &'a str,
+    pub extra_jvm_args: &'a str,
+    pub win_width: Option<u32>,
+    pub win_height: Option<u32>,
+    pub sync_shared: bool,
 }
 
 struct TempFileGuard {
@@ -353,9 +358,205 @@ fn write_tag_marker(path: &Path, tag: &str) {
     }
 }
 
-pub async fn ensure_client_jar<F>(mc: &str, mut report: F) -> Result<PathBuf, String>
+pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
+    compare_versions(remote_tag, current) == std::cmp::Ordering::Greater
+}
+
+pub async fn check_loader_update() -> Option<(String, String)> {
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(10))
+        .user_agent("CollectiveRustLauncher")
+        .build()
+        .ok()?;
+    let current = env!("CARGO_PKG_VERSION");
+
+    if let Ok(resp) = http
+        .get("https://api.github.com/repos/sql2b2t/collective-loader/releases/latest")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<Value>().await {
+                if let Some(tag) = json["tag_name"].as_str().map(str::trim) {
+                    if is_newer_version(tag, current) {
+                        let url = json["html_url"]
+                            .as_str()
+                            .filter(|u| u.starts_with("https://"))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "https://github.com/sql2b2t/collective-loader/releases/tag/{tag}"
+                                )
+                            });
+                        return Some((tag.to_string(), url));
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    let resp = http
+        .get("https://github.com/sql2b2t/collective-loader/releases/latest")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let tag = resp.url().path().rsplit('/').next()?.trim().to_string();
+    if !tag.is_empty() && tag != "latest" && is_newer_version(&tag, current) {
+        return Some((
+            tag.clone(),
+            format!("https://github.com/sql2b2t/collective-loader/releases/tag/{tag}"),
+        ));
+    }
+    None
+}
+
+pub fn split_cli_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+pub fn gc_preset_flags(preset: &str) -> &'static [&'static str] {
+    match preset.to_ascii_lowercase().as_str() {
+        "g1gc" => &["-XX:+UseG1GC", "-XX:+UnlockExperimentalVMOptions"],
+        "zgc" => &["-XX:+UseZGC"],
+        _ => &[],
+    }
+}
+
+pub fn read_log_tail(path: &Path, max_lines: usize) -> String {
+    if !path.is_file() || max_lines == 0 {
+        return String::new();
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let tail_slice = if bytes.len() > 32768 {
+        &bytes[bytes.len() - 32768..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(tail_slice);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+fn copy_if_newer(src: &Path, dst: &Path) {
+    let Ok(src_meta) = fs::metadata(src) else {
+        return;
+    };
+    if !src_meta.is_file() {
+        return;
+    }
+    let should_copy = match fs::metadata(dst) {
+        Ok(dst_meta) => match (src_meta.modified(), dst_meta.modified()) {
+            (Ok(sm), Ok(dm)) => sm > dm,
+            _ => src_meta.len() != dst_meta.len(),
+        },
+        Err(_) => true,
+    };
+    if !should_copy {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::copy(src, dst);
+}
+
+fn sync_dir_non_destructive(src: &Path, dst: &Path) {
+    if !src.is_dir() {
+        return;
+    }
+    let _ = fs::create_dir_all(dst);
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if ft.is_dir() {
+            sync_dir_non_destructive(&sp, &dp);
+        } else if ft.is_file() {
+            copy_if_newer(&sp, &dp);
+        }
+    }
+}
+
+pub fn sync_shared_before_launch(root: &Path, game_dir: &Path) {
+    let shared_dir = root.join("shared");
+    let _ = fs::create_dir_all(&shared_dir);
+
+    let shared_opts = shared_dir.join("options.txt");
+    let game_opts = game_dir.join("options.txt");
+    copy_if_newer(&shared_opts, &game_opts);
+    copy_if_newer(&game_opts, &shared_opts);
+
+    for sub in ["resourcepacks", "shaderpacks"] {
+        let s_sub = shared_dir.join(sub);
+        let g_sub = game_dir.join(sub);
+        sync_dir_non_destructive(&s_sub, &g_sub);
+        sync_dir_non_destructive(&g_sub, &s_sub);
+    }
+}
+
+pub fn sync_shared_after_exit(root: &Path, game_dir: &Path) {
+    let shared_dir = root.join("shared");
+    let _ = fs::create_dir_all(&shared_dir);
+    copy_if_newer(
+        &game_dir.join("options.txt"),
+        &shared_dir.join("options.txt"),
+    );
+    for sub in ["resourcepacks", "shaderpacks"] {
+        sync_dir_non_destructive(&game_dir.join(sub), &shared_dir.join(sub));
+    }
+}
+
+pub async fn ensure_client_jar<F>(mc: &str, report: F) -> Result<PathBuf, String>
 where
     F: FnMut(&str) + Send,
+{
+    ensure_client_jar_with_progress(mc, report, |_| {}).await
+}
+
+pub async fn ensure_client_jar_with_progress<F, P>(
+    mc: &str,
+    mut report: F,
+    mut on_progress: P,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(&str) + Send,
+    P: FnMut(Option<f32>) + Send,
 {
     if let Ok(dir) = std::env::var("COLLECTIVE_CLIENT_JARS") {
         let trimmed = dir.trim();
@@ -370,6 +571,7 @@ where
     let dest = cache_dir.join(format!("collective-{mc}.jar"));
     let tag_marker = cache_dir.join(format!("collective-{mc}.tag"));
 
+    on_progress(None);
     report(&format!("Проверка версии Collective {mc}…"));
 
     let meta_http = Client::builder()
@@ -401,7 +603,30 @@ where
                 }
 
                 report(&format!("Скачивание {} ({})…", asset.name, asset.tag));
-                fetch_file(&dl_http, &asset.url, &dest, "", &asset.sha256).await?;
+                let name_owned = asset.name.clone();
+                fetch_file_with_progress(
+                    &dl_http,
+                    &asset.url,
+                    &dest,
+                    "",
+                    &asset.sha256,
+                    |got, total| {
+                        let got_mb = got as f64 / (1024.0 * 1024.0);
+                        if let Some(tot) = total.filter(|&t| t > 0) {
+                            let pct = ((got as f64 / tot as f64) * 100.0).min(100.0);
+                            let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                            on_progress(Some((pct as f32) / 100.0));
+                            report(&format!(
+                                "{name_owned}: {got_mb:.1} / {tot_mb:.1} МБ ({pct:.0}%)"
+                            ));
+                        } else {
+                            on_progress(None);
+                            report(&format!("{name_owned}: {got_mb:.1} МБ"));
+                        }
+                    },
+                )
+                .await?;
+                on_progress(None);
                 if let Err(e) = validate_client_jar(&dest, mc) {
                     let _ = fs::remove_file(&dest);
                     return Err(e);
@@ -412,6 +637,7 @@ where
             .await
         }
         Err(net_err) => {
+            on_progress(None);
             if validate_client_jar(&dest, mc).is_ok() {
                 report("GitHub недоступен, использую кэш клиента");
                 return Ok(dest);
@@ -662,6 +888,20 @@ pub async fn fetch_file(
     sha1: &str,
     sha256: &str,
 ) -> Result<(), String> {
+    fetch_file_with_progress(http, url, dest, sha1, sha256, |_, _| {}).await
+}
+
+pub async fn fetch_file_with_progress<P>(
+    http: &Client,
+    url: &str,
+    dest: &Path,
+    sha1: &str,
+    sha256: &str,
+    mut on_progress: P,
+) -> Result<(), String>
+where
+    P: FnMut(u64, Option<u64>) + Send,
+{
     if verify_file_hashes(dest, sha1, sha256)? {
         return Ok(());
     }
@@ -677,7 +917,7 @@ pub async fn fetch_file(
     let temp = parent.join(format!(".tmp-{fname}.{}.{seq}.part", std::process::id()));
     let mut guard = TempFileGuard::new(temp.clone());
 
-    let resp = http
+    let mut resp = http
         .get(url)
         .send()
         .await
@@ -686,10 +926,9 @@ pub async fn fetch_file(
     if status != 200 {
         return Err(format!("HTTP {status}: {url}"));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Ошибка чтения ответа {url}: {e}"))?;
+    let total = resp.content_length();
+    let mut downloaded: u64 = 0;
+    let mut last_tick = Instant::now();
 
     {
         let mut out = OpenOptions::new()
@@ -697,11 +936,23 @@ pub async fn fetch_file(
             .write(true)
             .open(&temp)
             .map_err(|e| format!("Ошибка создания временного файла {}: {e}", temp.display()))?;
-        out.write_all(&bytes)
-            .map_err(|e| format!("Ошибка записи {}: {e}", temp.display()))?;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Ошибка чтения ответа {url}: {e}"))?
+        {
+            out.write_all(&chunk)
+                .map_err(|e| format!("Ошибка записи {}: {e}", temp.display()))?;
+            downloaded += chunk.len() as u64;
+            if last_tick.elapsed() >= Duration::from_millis(120) {
+                last_tick = Instant::now();
+                on_progress(downloaded, total);
+            }
+        }
         out.flush()
             .map_err(|e| format!("Ошибка сброса буфера {}: {e}", temp.display()))?;
     }
+    on_progress(downloaded, total);
 
     if !sha1.is_empty() && hash_file(&temp, false)? != sha1 {
         return Err(format!("SHA-1 не совпал: {url}"));
@@ -826,14 +1077,24 @@ fn quote_arg(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-pub async fn run_game<F, G>(
+pub async fn run_game<F, G>(cfg: LaunchConfig<'_>, log: F, on_game_started: G) -> Result<(), String>
+where
+    F: FnMut(&str) + Send,
+    G: FnMut() + Send,
+{
+    run_game_with_progress(cfg, log, on_game_started, |_| {}).await
+}
+
+pub async fn run_game_with_progress<F, G, P>(
     cfg: LaunchConfig<'_>,
     mut log: F,
     mut on_game_started: G,
+    mut on_progress: P,
 ) -> Result<(), String>
 where
     F: FnMut(&str) + Send,
     G: FnMut() + Send,
+    P: FnMut(Option<f32>) + Send,
 {
     static USER_RE: OnceLock<Regex> = OnceLock::new();
     let user_re = USER_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_]{3,16}$").expect("valid regex"));
@@ -857,6 +1118,11 @@ where
     let java_path = cfg.java_path;
     let client_jar = cfg.client_jar;
     let ram_mb = cfg.ram_mb;
+    let gc_preset = cfg.gc_preset;
+    let extra_jvm_args = cfg.extra_jvm_args;
+    let win_width = cfg.win_width;
+    let win_height = cfg.win_height;
+    let sync_shared = cfg.sync_shared;
 
     let game_dir = root.join(target.mc);
     let libs_dir = root.join("libraries");
@@ -1117,10 +1383,18 @@ where
 
         while let Some(res) = tasks.next().await {
             let n = res?;
-            if n % 200 == 0 {
-                log(&format!("Ресурсы: {n}/{total_assets}"));
+            if n % 100 == 0 || n == total_assets {
+                let frac = if total_assets > 0 {
+                    Some((n as f32 / total_assets as f32).clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+                on_progress(frac);
+                let pct = frac.map(|f| (f * 100.0).round() as u32).unwrap_or(100);
+                log(&format!("Ресурсы: {n}/{total_assets} ({pct}%)"));
             }
         }
+        on_progress(None);
 
         log("Установка Fabric API и Baritone");
         let api_enc = target.api.replace('+', "%2B");
@@ -1149,6 +1423,9 @@ where
             target.mc,
             already_running,
         )?;
+        if sync_shared {
+            sync_shared_before_launch(root, &game_dir);
+        }
 
         let computed_uuid = java_name_uuid(&format!("OfflinePlayer:{user}"));
 
@@ -1212,6 +1489,14 @@ where
         let mut argv: Vec<String> = Vec::new();
         let clamped_ram = ram_mb.clamp(1024, 65536);
         argv.push(format!("-Xmx{clamped_ram}M"));
+        for flag in gc_preset_flags(gc_preset) {
+            argv.push((*flag).to_string());
+        }
+        for flag in split_cli_args(extra_jvm_args) {
+            if !flag.starts_with("-Xmx") {
+                argv.push(flag);
+            }
+        }
         for a in defaults {
             let expanded = expand(&a)?;
             if !expanded.starts_with("-Xmx") {
@@ -1233,6 +1518,12 @@ where
         }
         for a in collect_args(profile["arguments"]["game"].as_array(), sys_ver, sys_os) {
             argv.push(expand(&a)?);
+        }
+        if let (Some(w), Some(h)) = (win_width.filter(|&x| x >= 320), win_height.filter(|&y| y >= 240)) {
+            argv.push("--width".to_string());
+            argv.push(w.to_string());
+            argv.push("--height".to_string());
+            argv.push(h.to_string());
         }
 
         log(&format!("Запуск Minecraft; журнал: {}", log_path.display()));
@@ -1297,13 +1588,23 @@ where
         .map_err(|e| format!("Ошибка процесса Minecraft: {e}"))?;
     drop(running_guard);
     let _ = fs::remove_file(&arg_file);
+    if sync_shared {
+        sync_shared_after_exit(root, &game_dir);
+    }
 
     if !status.success() {
         let code = status.code().unwrap_or(-1);
-        return Err(format!(
-            "Minecraft завершился с ошибкой (код {code}). Журнал: {}",
-            log_path.display()
-        ));
+        let tail = read_log_tail(&log_path, 25);
+        return if tail.is_empty() {
+            Err(format!(
+                "Minecraft завершился с ошибкой (код {code}). Журнал: {}",
+                log_path.display()
+            ))
+        } else {
+            Err(format!(
+                "Minecraft завершился с ошибкой (код {code}).\n\nПоследние строки game.log:\n{tail}"
+            ))
+        };
     }
 
     log("Minecraft завершился: код 0");

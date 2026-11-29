@@ -1,7 +1,7 @@
 use crate::config::{default_root_dir, find_target, settings_file_path, Properties, TARGETS};
 use crate::java;
 use crate::launcher;
-use crate::modrinth::{self, InstalledMod, ModEntry};
+use crate::modrinth::{self, ContentKind, InstalledMod, ModEntry};
 use crate::shader::{make_paint_callback, BackdropShader, ShaderUniforms};
 use crate::theme::{
     color_to_vec3, lerp_color, palette_from_props, selected_theme, theme_names, to_hex,
@@ -45,12 +45,15 @@ enum ModsSubTab {
 
 enum UiEvent {
     Status(String),
+    Progress(Option<f32>),
+    LoaderUpdate(String, String),
     GameSpawned,
     GameSetupFailed(String),
     GameExited(Result<(), String>),
     ModsSearchOk {
         generation: u64,
         append: bool,
+        kind: ContentKind,
         query: String,
         version: String,
         results: Vec<ModEntry>,
@@ -221,6 +224,11 @@ struct CollectiveApp {
     tab: Tab,
     prep_tasks: usize,
     running_games: usize,
+    dl_progress: Option<f32>,
+    loader_update: Option<(String, String)>,
+    show_log_modal: bool,
+    log_text: String,
+    log_last_refresh: Instant,
     status: String,
     mods_status: String,
     error_modal: Option<String>,
@@ -231,6 +239,7 @@ struct CollectiveApp {
 
     // Mods tab
     mods_subtab: ModsSubTab,
+    mod_kind: ContentKind,
     mod_mc: String,
     mod_query: String,
     mod_results: Vec<ModEntry>,
@@ -239,6 +248,7 @@ struct CollectiveApp {
     mod_offset: usize,
     last_mod_query: String,
     last_mod_mc: String,
+    last_mod_kind: ContentKind,
     search_generation: u64,
     mod_more_enabled: bool,
     icon_cache: HashMap<String, Option<TextureHandle>>,
@@ -250,6 +260,11 @@ struct CollectiveApp {
     java_path: String,
     ram_mb: u32,
     max_ram_mb: u32,
+    gc_preset: String,
+    extra_jvm_args: String,
+    game_width: String,
+    game_height: String,
+    sync_shared: bool,
     reduce_motion: bool,
 
     // Visuals, shaders & motion
@@ -311,6 +326,15 @@ impl CollectiveApp {
             .parse::<u32>()
             .unwrap_or(3072)
             .clamp(1024, max_ram_mb);
+        let gc_preset = match props.get("jvmGc", "Авто").as_str() {
+            "G1GC" => "G1GC".to_string(),
+            "ZGC" => "ZGC".to_string(),
+            _ => "Авто".to_string(),
+        };
+        let extra_jvm_args = props.get("jvmArgs", "");
+        let game_width = props.get("gameWidth", "");
+        let game_height = props.get("gameHeight", "");
+        let sync_shared = props.get("syncSharedConfig", "false") == "true";
         let reduce_motion = props.get("reduceMotion", "false") == "true";
 
         let logo_tex = image::load_from_memory(LOGO_BYTES).ok().map(|img| {
@@ -342,12 +366,18 @@ impl CollectiveApp {
             tab: initial_tab,
             prep_tasks: 0,
             running_games: 0,
+            dl_progress: None,
+            loader_update: None,
+            show_log_modal: false,
+            log_text: String::new(),
+            log_last_refresh: Instant::now(),
             status: init_status,
             mods_status: "Готово".to_string(),
             error_modal: init_error,
             selected_mc: default_mc.clone(),
             install_dir,
             mods_subtab: ModsSubTab::Catalog,
+            mod_kind: ContentKind::Mod,
             mod_mc: default_mc,
             mod_query: String::new(),
             mod_results: Vec::new(),
@@ -356,6 +386,7 @@ impl CollectiveApp {
             mod_offset: 0,
             last_mod_query: String::new(),
             last_mod_mc: String::new(),
+            last_mod_kind: ContentKind::Mod,
             search_generation: 0,
             mod_more_enabled: false,
             icon_cache: HashMap::new(),
@@ -365,6 +396,11 @@ impl CollectiveApp {
             java_path,
             ram_mb,
             max_ram_mb,
+            gc_preset,
+            extra_jvm_args,
+            game_width,
+            game_height,
+            sync_shared,
             reduce_motion,
             custom_chrome,
             logo_tex,
@@ -403,6 +439,12 @@ impl CollectiveApp {
                 },
             ];
         }
+        let tx_upd = app.tx.clone();
+        app.rt.spawn(async move {
+            if let Some((tag, url)) = launcher::check_loader_update().await {
+                tx_upd.send(UiEvent::LoaderUpdate(tag, url));
+            }
+        });
         app
     }
 
@@ -419,8 +461,13 @@ impl CollectiveApp {
                         self.mods_status = s;
                     }
                 }
+                UiEvent::Progress(p) => self.dl_progress = p,
+                UiEvent::LoaderUpdate(tag, url) => self.loader_update = Some((tag, url)),
                 UiEvent::GameSpawned => {
                     self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    if self.prep_tasks == 0 {
+                        self.dl_progress = None;
+                    }
                     self.running_games += 1;
                     if self.prep_tasks == 0 {
                         self.status = if self.running_games > 1 {
@@ -432,6 +479,9 @@ impl CollectiveApp {
                 }
                 UiEvent::GameSetupFailed(e) => {
                     self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    if self.prep_tasks == 0 {
+                        self.dl_progress = None;
+                    }
                     if self.prep_tasks == 0 && self.running_games == 0 {
                         self.status = "Ошибка запуска".to_string();
                     }
@@ -455,6 +505,7 @@ impl CollectiveApp {
                 UiEvent::ModsSearchOk {
                     generation,
                     append,
+                    kind,
                     query,
                     version,
                     results,
@@ -467,12 +518,13 @@ impl CollectiveApp {
                             self.mod_results = results;
                             self.selected_mod_idx = None;
                         }
+                        self.last_mod_kind = kind;
                         self.last_mod_query = query;
                         self.last_mod_mc = version;
                         self.mod_offset += 40;
                         self.mod_more_enabled = !empty;
                         self.mods_status = if self.mod_results.is_empty() {
-                            "Моды не найдены".to_string()
+                            "Ничего не найдено".to_string()
                         } else {
                             format!("Показано: {}", self.mod_results.len())
                         };
@@ -541,16 +593,39 @@ impl CollectiveApp {
         let custom_mode = self.java_mode_custom;
         let preferred_java = self.java_path.clone();
         let ram_mb = self.ram_mb;
+        let gc_preset = self.gc_preset.clone();
+        let extra_jvm_args = self.extra_jvm_args.clone();
+        let win_width = self
+            .game_width
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v >= 320);
+        let win_height = self
+            .game_height
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v >= 240);
+        let sync_shared = self.sync_shared;
         let tx = self.tx.clone();
 
         self.prep_tasks += 1;
+        self.dl_progress = None;
         self.status = format!("Подготовка Minecraft {}", target.mc);
 
         self.rt.spawn(async move {
             let tx_client = tx.clone();
-            let client_jar = match launcher::ensure_client_jar(target.mc, move |msg| {
-                tx_client.send(UiEvent::Status(msg.to_string()));
-            })
+            let tx_client_prog = tx.clone();
+            let client_jar = match launcher::ensure_client_jar_with_progress(
+                target.mc,
+                move |msg| {
+                    tx_client.send(UiEvent::Status(msg.to_string()));
+                },
+                move |prog| {
+                    tx_client_prog.send(UiEvent::Progress(prog));
+                },
+            )
             .await
             {
                 Ok(p) => p,
@@ -565,9 +640,17 @@ impl CollectiveApp {
                 java::custom(target.java, &preferred_java)
             } else {
                 let tx_java = tx.clone();
-                java::find_or_download(target.java, &preferred_java, move |msg| {
-                    tx_java.send(UiEvent::Status(msg.to_string()));
-                })
+                let tx_java_prog = tx.clone();
+                java::find_or_download_with_progress(
+                    target.java,
+                    &preferred_java,
+                    move |msg| {
+                        tx_java.send(UiEvent::Status(msg.to_string()));
+                    },
+                    move |prog| {
+                        tx_java_prog.send(UiEvent::Progress(prog));
+                    },
+                )
                 .await
             };
             let java_bin = match java_res {
@@ -581,6 +664,7 @@ impl CollectiveApp {
 
             let tx_log = tx.clone();
             let tx_started = tx.clone();
+            let tx_prog = tx.clone();
             let spawned = Arc::new(AtomicBool::new(false));
             let spawned_cb = spawned.clone();
             let cfg = launcher::LaunchConfig {
@@ -590,8 +674,13 @@ impl CollectiveApp {
                 java_path: &java_bin,
                 client_jar: &client_jar,
                 ram_mb,
+                gc_preset: &gc_preset,
+                extra_jvm_args: &extra_jvm_args,
+                win_width,
+                win_height,
+                sync_shared,
             };
-            let res = launcher::run_game(
+            let res = launcher::run_game_with_progress(
                 cfg,
                 move |msg| {
                     tx_log.send(UiEvent::Status(msg.to_string()));
@@ -599,6 +688,9 @@ impl CollectiveApp {
                 move || {
                     spawned_cb.store(true, Ordering::SeqCst);
                     tx_started.send(UiEvent::GameSpawned);
+                },
+                move |prog| {
+                    tx_prog.send(UiEvent::Progress(prog));
                 },
             )
             .await;
@@ -617,7 +709,12 @@ impl CollectiveApp {
     fn search_mods(&mut self, append: bool) {
         let query = self.mod_query.trim().to_string();
         let version = self.mod_mc.clone();
-        if append && (query != self.last_mod_query || version != self.last_mod_mc) {
+        let kind = self.mod_kind;
+        if append
+            && (query != self.last_mod_query
+                || version != self.last_mod_mc
+                || kind != self.last_mod_kind)
+        {
             self.mod_offset = 0;
             self.search_mods(false);
             return;
@@ -629,15 +726,16 @@ impl CollectiveApp {
         self.search_generation += 1;
         let generation = self.search_generation;
         self.mod_more_enabled = false;
-        self.mods_status = "Поиск модов…".to_string();
+        self.mods_status = "Поиск на Modrinth…".to_string();
 
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            match modrinth::search(&query, &version, offset).await {
+            match modrinth::search_content(kind, &query, &version, offset).await {
                 Ok(results) => {
                     tx.send(UiEvent::ModsSearchOk {
                         generation,
                         append,
+                        kind,
                         query,
                         version,
                         results,
@@ -661,6 +759,7 @@ impl CollectiveApp {
             return;
         };
         let version = self.mod_mc.clone();
+        let kind = self.mod_kind;
         let dir = self.install_dir.trim();
         let root = if dir.is_empty() {
             default_root_dir()
@@ -674,7 +773,7 @@ impl CollectiveApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let tx_log = tx.clone();
-            let res = modrinth::install(&entry.id, &version, &root, move |msg| {
+            let res = modrinth::install_content(kind, &entry.id, &version, &root, move |msg| {
                 tx_log.send(UiEvent::Status(msg.to_string()));
             })
             .await;
@@ -746,6 +845,15 @@ impl CollectiveApp {
             self.error_modal = Some("Выбери исполняемый файл Java.".to_string());
             return;
         }
+        let gw = parse_optional_dim(&self.game_width, 320, "Ширина окна");
+        let gh = parse_optional_dim(&self.game_height, 240, "Высота окна");
+        let (gw, gh) = match (gw, gh) {
+            (Ok(w), Ok(h)) => (w, h),
+            (Err(e), _) | (_, Err(e)) => {
+                self.error_modal = Some(e);
+                return;
+            }
+        };
         self.username = name.clone();
         self.java_path = java_p.clone();
         self.props.set("username", name);
@@ -760,6 +868,15 @@ impl CollectiveApp {
         );
         self.props.remove("clientJar");
         self.props.set("ramMb", self.ram_mb.to_string());
+        self.props.set("jvmGc", self.gc_preset.clone());
+        self.props
+            .set("jvmArgs", self.extra_jvm_args.trim().to_string());
+        self.props
+            .set("gameWidth", gw.map(|v| v.to_string()).unwrap_or_default());
+        self.props
+            .set("gameHeight", gh.map(|v| v.to_string()).unwrap_or_default());
+        self.props
+            .set("syncSharedConfig", self.sync_shared.to_string());
         self.props
             .set("reduceMotion", self.reduce_motion.to_string());
 
@@ -783,10 +900,24 @@ impl CollectiveApp {
 
     fn refresh_installed_mods(&mut self) {
         let root = self.mods_root_dir();
-        match modrinth::list_installed_mods(&root, &self.mod_mc) {
+        match modrinth::list_installed_content(&root, &self.mod_mc, self.mod_kind) {
             Ok(list) => self.installed_mods = list,
             Err(e) => self.mods_status = e,
         }
+    }
+
+    fn refresh_game_log(&mut self) {
+        let log_path = self
+            .mods_root_dir()
+            .join(&self.selected_mc)
+            .join("game.log");
+        let tail = launcher::read_log_tail(&log_path, 120);
+        self.log_text = if tail.is_empty() {
+            format!("Журнал пока пуст: {}", log_path.display())
+        } else {
+            tail
+        };
+        self.log_last_refresh = Instant::now();
     }
 
     fn switch_tab(&mut self, next: Tab) {
@@ -1385,6 +1516,20 @@ fn handle_window_resize(ctx: &egui::Context) {
     }
 }
 
+fn parse_optional_dim(raw: &str, min_val: u32, label: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val = trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("{label}: введи целое число или оставь пустым"))?;
+    if val < min_val || val > 7680 {
+        return Err(format!("{label}: допустимо от {min_val} до 7680"));
+    }
+    Ok(Some(val))
+}
+
 fn draw_diamond_icon(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
     let pts = vec![
         Pos2::new(center.x, center.y - radius),
@@ -1395,7 +1540,13 @@ fn draw_diamond_icon(painter: &egui::Painter, center: Pos2, radius: f32, color: 
     painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-fn draw_progress_bar(ui: &mut egui::Ui, busy: bool, reduce_motion: bool, theme: &ResolvedTheme) {
+fn draw_progress_bar(
+    ui: &mut egui::Ui,
+    busy: bool,
+    progress: Option<f32>,
+    reduce_motion: bool,
+    theme: &ResolvedTheme,
+) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 4.0), egui::Sense::hover());
     let dur = if reduce_motion { 0.0 } else { 0.20 };
@@ -1409,6 +1560,20 @@ fn draw_progress_bar(ui: &mut egui::Ui, busy: bool, reduce_motion: bool, theme: 
     }
     let track = lerp_color(theme.track_idle, theme.raised, active_t);
     ui.painter().rect_filled(rect, Rounding::same(2.0), track);
+    let bar_col = Color32::from_rgba_unmultiplied(
+        theme.accent.r(),
+        theme.accent.g(),
+        theme.accent.b(),
+        (active_t * 255.0).round() as u8,
+    );
+    if let Some(frac) = progress {
+        let filled_w = (width * frac.clamp(0.0, 1.0)).max(2.0);
+        let bar_rect =
+            Rect::from_min_max(rect.min, Pos2::new(rect.left() + filled_w, rect.bottom()));
+        ui.painter()
+            .rect_filled(bar_rect, Rounding::same(2.0), bar_col);
+        return;
+    }
     if reduce_motion {
         ui.painter()
             .rect_filled(rect, Rounding::same(2.0), theme.accent);
@@ -1423,12 +1588,6 @@ fn draw_progress_bar(ui: &mut egui::Ui, busy: bool, reduce_motion: bool, theme: 
         Pos2::new((x0 + seg_w).min(rect.right()), rect.bottom()),
     );
     if bar_rect.width() > 0.0 {
-        let bar_col = Color32::from_rgba_unmultiplied(
-            theme.accent.r(),
-            theme.accent.g(),
-            theme.accent.b(),
-            (active_t * 255.0).round() as u8,
-        );
         ui.painter()
             .rect_filled(bar_rect, Rounding::same(2.0), bar_col);
     }
@@ -1826,31 +1985,130 @@ impl eframe::App for CollectiveApp {
                         } else {
                             &self.status
                         };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(active_status).color(theme.muted).size(11.0),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(active_status);
-                        draw_progress_bar(ui, self.prep_tasks > 0, self.reduce_motion, &theme);
+                        ui.horizontal(|ui| {
+                            let upd_w = if self.loader_update.is_some() {
+                                130.0
+                            } else {
+                                0.0
+                            };
+                            let st_w = (ui.available_width() - upd_w).max(80.0);
+                            ui.allocate_ui(Vec2::new(st_w, 16.0), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(active_status).color(theme.muted).size(11.0),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(active_status);
+                            });
+                            if let Some((tag, url)) = self.loader_update.clone() {
+                                let lbl = RichText::new(format!("Обновить {tag}"))
+                                    .color(theme.accent)
+                                    .size(11.0);
+                                if ui
+                                    .add(egui::Button::new(lbl).frame(false))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    let _ = open::that(&url);
+                                }
+                            }
+                        });
+                        draw_progress_bar(
+                            ui,
+                            self.prep_tasks > 0,
+                            self.dl_progress,
+                            self.reduce_motion,
+                            &theme,
+                        );
                     });
             });
 
-        // Error modal
+        // Error modal with scrollable crash log & copy button
         if let Some(err) = self.error_modal.clone() {
             let reduce = self.reduce_motion;
             egui::Window::new("Collective")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([320.0, 140.0])
+                .fixed_size([360.0, 220.0])
                 .show(ctx, |ui| {
-                    ui.label(RichText::new(err).color(theme.text).size(13.0));
-                    ui.add_space(12.0);
-                    if primary_button(ui, "ОК", true, 90.0, reduce, &theme).clicked() {
-                        self.error_modal = None;
-                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(155.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&err).color(theme.text).size(12.0));
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "ОК", true, 90.0, reduce, &theme).clicked() {
+                            self.error_modal = None;
+                        }
+                        if tonal_button(
+                            ui,
+                            "Копировать",
+                            true,
+                            Vec2::new(108.0, 38.0),
+                            reduce,
+                            &theme,
+                        )
+                        .clicked()
+                        {
+                            ctx.copy_text(err.clone());
+                        }
+                    });
+                });
+        }
+
+        // Live game.log viewer modal
+        if self.show_log_modal {
+            if self.log_last_refresh.elapsed() >= Duration::from_secs(1) {
+                self.refresh_game_log();
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+            let reduce = self.reduce_motion;
+            egui::Window::new("Журнал game.log")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .fixed_size([380.0, 320.0])
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(245.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&self.log_text)
+                                    .color(theme.text)
+                                    .size(10.5)
+                                    .monospace(),
+                            );
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "Закрыть", true, 88.0, reduce, &theme).clicked()
+                        {
+                            self.show_log_modal = false;
+                        }
+                        if tonal_button(
+                            ui,
+                            "Копировать",
+                            true,
+                            Vec2::new(98.0, 38.0),
+                            reduce,
+                            &theme,
+                        )
+                        .clicked()
+                        {
+                            ctx.copy_text(self.log_text.clone());
+                        }
+                        if tonal_button(ui, "Папка", true, Vec2::new(72.0, 38.0), reduce, &theme)
+                            .clicked()
+                        {
+                            let dir = self.mods_root_dir().join(&self.selected_mc);
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = open::that(&dir);
+                        }
+                    });
                 });
         }
     }
@@ -1916,18 +2174,35 @@ impl CollectiveApp {
         let spacer = (ui.available_height() - 50.0).max(8.0);
         ui.add_space(spacer);
 
-        if primary_button(
-            ui,
-            "Установить и запустить",
-            true,
-            avail_w,
-            self.reduce_motion,
-            theme,
-        )
-        .clicked()
-        {
-            self.start_install();
-        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let launch_w = (avail_w - 72.0).max(140.0);
+            if primary_button(
+                ui,
+                "Установить и запустить",
+                true,
+                launch_w,
+                self.reduce_motion,
+                theme,
+            )
+            .clicked()
+            {
+                self.start_install();
+            }
+            if tonal_button(
+                ui,
+                "Лог",
+                true,
+                Vec2::new(64.0, 44.0),
+                self.reduce_motion,
+                theme,
+            )
+            .clicked()
+            {
+                self.refresh_game_log();
+                self.show_log_modal = true;
+            }
+        });
     }
 
     fn render_mods_tab(&mut self, ui: &mut egui::Ui, theme: &ResolvedTheme) {
@@ -1974,7 +2249,7 @@ impl CollectiveApp {
                     if sub == ModsSubTab::Installed {
                         self.refresh_installed_mods();
                         self.mods_status =
-                            format!("Установлено модов: {}", self.installed_mods.len());
+                            format!("{}: {}", self.mod_kind.label(), self.installed_mods.len());
                     }
                 }
             }
@@ -1989,29 +2264,64 @@ impl CollectiveApp {
             )
             .clicked()
             {
-                let mods_dir = self.mods_root_dir().join(&self.mod_mc).join("mods");
-                let _ = std::fs::create_dir_all(&mods_dir);
-                let _ = open::that(&mods_dir);
+                let target_dir = self
+                    .mods_root_dir()
+                    .join(&self.mod_mc)
+                    .join(self.mod_kind.folder_name());
+                let _ = std::fs::create_dir_all(&target_dir);
+                let _ = open::that(&target_dir);
             }
         });
 
         let versions: Vec<&str> = TARGETS.iter().map(|t| t.mc).collect();
-        if md_combo_h(
-            ui,
-            "mod_mc_version",
-            &mut self.mod_mc,
-            &versions,
-            avail_w,
-            38.0,
-            theme,
-        ) {
-            self.props.set("version", self.mod_mc.clone());
-            let _ = self.save_props();
+        let kinds = [
+            ContentKind::Mod.label(),
+            ContentKind::Shader.label(),
+            ContentKind::ResourcePack.label(),
+        ];
+        let mut kind_str = self.mod_kind.label().to_string();
+        let mut filter_changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let ver_w = (avail_w * 0.42).max(96.0);
+            let kind_w = (avail_w - ver_w - 6.0).max(110.0);
+            if md_combo_h(
+                ui,
+                "mod_mc_version",
+                &mut self.mod_mc,
+                &versions,
+                ver_w,
+                36.0,
+                theme,
+            ) {
+                self.props.set("version", self.mod_mc.clone());
+                let _ = self.save_props();
+                filter_changed = true;
+            }
+            if md_combo_h(
+                ui,
+                "mod_content_kind",
+                &mut kind_str,
+                &kinds,
+                kind_w,
+                36.0,
+                theme,
+            ) {
+                self.mod_kind = match kind_str.as_str() {
+                    "Шейдеры" => ContentKind::Shader,
+                    "Ресурспаки" => ContentKind::ResourcePack,
+                    _ => ContentKind::Mod,
+                };
+                filter_changed = true;
+            }
+        });
+        if filter_changed {
             if self.mods_subtab == ModsSubTab::Catalog {
                 self.search_mods(false);
             } else {
                 self.refresh_installed_mods();
-                self.mods_status = format!("Установлено модов: {}", self.installed_mods.len());
+                self.mods_status =
+                    format!("{}: {}", self.mod_kind.label(), self.installed_mods.len());
             }
         }
 
@@ -2030,9 +2340,12 @@ impl CollectiveApp {
                     if self.installed_mods.is_empty() {
                         ui.centered_and_justified(|ui| {
                             ui.label(
-                                RichText::new("В папке mods пока нет модов")
-                                    .color(theme.muted)
-                                    .size(12.0),
+                                RichText::new(format!(
+                                    "В папке {} пока пусто",
+                                    self.mod_kind.folder_name()
+                                ))
+                                .color(theme.muted)
+                                .size(12.0),
                             );
                         });
                     } else {
@@ -2356,7 +2669,7 @@ impl CollectiveApp {
             let install_w = avail_w - 76.0;
             if primary_button(
                 ui,
-                "Установить мод",
+                self.mod_kind.install_button(),
                 can_install,
                 install_w,
                 self.reduce_motion,
@@ -2583,7 +2896,89 @@ impl CollectiveApp {
                     }
                 }
 
+                // JVM GC preset
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    fixed_label(ui, "Сборщик", 34.0, theme.muted);
+                    md_combo_h(
+                        ui,
+                        "jvm_gc",
+                        &mut self.gc_preset,
+                        &["Авто", "G1GC", "ZGC"],
+                        mid_w,
+                        34.0,
+                        theme,
+                    );
+                });
+
+                // Extra JVM flags
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    fixed_label(ui, "JVM флаги", 38.0, theme.muted);
+                    let mut flags = self.extra_jvm_args.clone();
+                    self.typing_text_edit(
+                        ui,
+                        TextFieldOpts {
+                            id: "jvm_args",
+                            hint: "-XX:+UseStringDeduplication",
+                            enabled: true,
+                            width: mid_w,
+                        },
+                        &mut flags,
+                        theme,
+                    );
+                    self.extra_jvm_args = flags;
+                });
+
+                // Minecraft window dimensions
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    fixed_label(ui, "Окно игры", 38.0, theme.muted);
+                    let dim_w = ((mid_w - 18.0) * 0.5).max(58.0);
+                    let mut gw = self.game_width.clone();
+                    self.typing_text_edit(
+                        ui,
+                        TextFieldOpts {
+                            id: "game_width",
+                            hint: "Ширина",
+                            enabled: true,
+                            width: dim_w,
+                        },
+                        &mut gw,
+                        theme,
+                    );
+                    self.game_width = gw;
+                    ui.label(RichText::new("×").color(theme.muted).size(12.0));
+                    let mut gh = self.game_height.clone();
+                    self.typing_text_edit(
+                        ui,
+                        TextFieldOpts {
+                            id: "game_height",
+                            hint: "Высота",
+                            enabled: true,
+                            width: dim_w,
+                        },
+                        &mut gh,
+                        theme,
+                    );
+                    self.game_height = gh;
+                });
+
                 ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.sync_shared,
+                        RichText::new("Общие настройки и паки (1.21.4 / 1.21.11 / 26.2)")
+                            .color(theme.muted)
+                            .size(12.0),
+                    )
+                    .changed()
+                {
+                    self.props
+                        .set("syncSharedConfig", self.sync_shared.to_string());
+                    let _ = self.save_props();
+                }
+
                 if ui
                     .checkbox(
                         &mut self.reduce_motion,
