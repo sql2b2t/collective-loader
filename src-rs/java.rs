@@ -194,10 +194,19 @@ pub fn find(required: u32, preferred: &str) -> Result<PathBuf, String> {
         }
     }
 
-    let mut matching: Vec<(PathBuf, u32)> = candidates
-        .into_iter()
-        .filter_map(|p| java_major(&p).filter(|&v| v >= required).map(|v| (p, v)))
-        .collect();
+    let mut matching: Vec<(PathBuf, u32)> = Vec::new();
+    let mut seen_real: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in candidates {
+        // Symlinked JDK dirs (e.g. /usr/lib/jvm/default -> java-21-openjdk) would otherwise be
+        // probed several times.
+        let real = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !seen_real.insert(real) {
+            continue;
+        }
+        if let Some(v) = java_major(&p).filter(|&v| v >= required) {
+            matching.push((p, v));
+        }
+    }
     matching.sort_by_key(|(_, v)| *v);
 
     matching.into_iter().map(|(p, _)| p).next().ok_or_else(|| {
@@ -218,7 +227,13 @@ where
     F: FnMut(&str) + Send,
     P: FnMut(Option<f32>) + Send,
 {
-    if let Ok(found) = find(required, preferred) {
+    // `find` spawns `java -version` for every candidate (~0.2-2 s of blocking work): keep it
+    // off the async worker thread.
+    let preferred_owned = preferred.to_string();
+    let found = tokio::task::spawn_blocking(move || find(required, &preferred_owned))
+        .await
+        .map_err(|e| format!("Ошибка поиска Java: {e}"))?;
+    if let Ok(found) = found {
         return Ok(found);
     }
 
@@ -304,7 +319,11 @@ where
 
     let rt_dir = runtime_root();
     let final_dir = rt_dir.join(format!("java-{required}"));
-    let archive_path = rt_dir.join(format!("download-{required}-{}", archive_name));
+    let archive_path = rt_dir.join(format!(
+        "download-{required}-{}-{}",
+        std::process::id(),
+        archive_name
+    ));
     let extract_dir = rt_dir.join(format!(".extract-java-{required}-{}", std::process::id()));
 
     report(&format!("Загрузка {archive_name}…"));
@@ -327,6 +346,8 @@ where
 
     report(&format!("Распаковка Java {required}…"));
     let installed_bin = with_install_lock(&rt_dir, || {
+        cleanup_runtime_leftovers(&rt_dir, Some(&archive_path));
+
         // Re-check under lock in case another process already installed it.
         if let Some(existing) = find_java_bin_in_dir(&final_dir, required) {
             let _ = fs::remove_file(&archive_path);
@@ -356,7 +377,14 @@ where
             )
         })?;
 
-        let _ = fs::remove_dir_all(&final_dir);
+        if final_dir.exists() {
+            fs::remove_dir_all(&final_dir).map_err(|e| {
+                format!(
+                    "Не удалось заменить повреждённую Java {required} в {} (закрой запущенную игру): {e}",
+                    final_dir.display()
+                )
+            })?;
+        }
         if let Err(e) = fs::rename(&root_inside, &final_dir) {
             let _ = fs::remove_dir_all(&extract_dir);
             return Err(format!("Не удалось переместить Java {required}: {e}"));
@@ -417,7 +445,7 @@ fn safe_rel(rel: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
     let file =
         File::open(archive_path).map_err(|e| format!("Не удалось открыть архив Java: {e}"))?;
     let gz = GzDecoder::new(file);
@@ -438,16 +466,21 @@ fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
         let target = dest.join(clean);
         if entry.header().entry_type().is_symlink() {
             if let Ok(Some(link_target)) = entry.link_name() {
-                if let Some(parent) = target.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                #[cfg(unix)]
-                {
-                    let _ = std::os::unix::fs::symlink(link_target, &target);
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = link_target;
+                // Adoptium archives do not contain symlinks. Accept only a relative target that
+                // stays inside the extraction directory; anything else could redirect later
+                // entries (or the game) outside of it.
+                if symlink_target_is_safe(&target, link_target.as_ref(), dest) {
+                    if let Some(parent) = target.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    #[cfg(unix)]
+                    {
+                        let _ = std::os::unix::fs::symlink(&*link_target, &target);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = link_target;
+                    }
                 }
             }
             continue;
@@ -459,11 +492,70 @@ fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Ошибка создания папки Java: {e}"))?;
         }
-        entry
-            .unpack(&target)
-            .map_err(|e| format!("Ошибка распаковки файла Java: {e}"))?;
+        // `unpack_in` (unlike `unpack`) refuses to write through a path that escapes `dest`
+        // (e.g. via a symlinked directory created by an earlier entry).
+        match entry.unpack_in(dest) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "Небезопасный путь в архиве Java: {}",
+                    rel.display()
+                ))
+            }
+            Err(e) => return Err(format!("Ошибка распаковки файла Java: {e}")),
+        }
     }
     Ok(())
+}
+
+/// Normalizes a path by resolving `.` and `..` lexically, never climbing above the filesystem root.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(p) => out.push(p),
+        }
+    }
+    out
+}
+
+/// A symlink entry may only point to a relative path that resolves inside `dest`.
+pub(crate) fn symlink_target_is_safe(link_path: &Path, target: &Path, dest: &Path) -> bool {
+    if target.is_absolute() {
+        return false;
+    }
+    let Some(parent) = link_path.parent() else {
+        return false;
+    };
+    let resolved = normalize_lexically(&parent.join(target));
+    resolved.starts_with(dest)
+}
+
+/// Removes leftovers of interrupted Java downloads/extractions from previous runs.
+fn cleanup_runtime_leftovers(rt_dir: &Path, keep_archive: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(rt_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let p = entry.path();
+        if keep_archive.is_some_and(|keep| keep == p) {
+            continue;
+        }
+        if name.starts_with(".extract-java-") || name.starts_with("download-") {
+            let _ = if p.is_dir() {
+                fs::remove_dir_all(&p)
+            } else {
+                fs::remove_file(&p)
+            };
+        }
+    }
 }
 
 fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
@@ -486,8 +578,11 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Ошибка создания папки Java: {e}"))?;
         }
-        let mut out_file =
-            File::create(&out_path).map_err(|e| format!("Ошибка создания файла Java: {e}"))?;
+        let mut out_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+            .map_err(|e| format!("Ошибка создания файла Java: {e}"))?;
         std::io::copy(&mut entry, &mut out_file)
             .map_err(|e| format!("Ошибка записи файла Java: {e}"))?;
         #[cfg(unix)]
@@ -511,7 +606,7 @@ pub fn system_ram_mb() -> u32 {
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(0);
                     if kb > 0 {
-                        return (kb / 1024).clamp(2048, 65536) as u32;
+                        return (kb / 1024).clamp(256, 65536) as u32;
                     }
                 }
             }

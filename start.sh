@@ -9,5 +9,5 @@ if [[ -x ./target/release/collective-launcher ]]; then
   exec ./target/release/collective-launcher "$@"
 fi
 
-printf 'Бинарник collective-launcher не найден. Запусти ./build.sh для сборки.\n' >&2
+printf 'Бинарник collective-launcher не найден. Собери проект командой: cargo build --release\n' >&2
 exit 1

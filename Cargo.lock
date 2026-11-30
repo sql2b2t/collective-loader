@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "collective-launcher"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "dirs",
  "eframe",
@@ -573,14 +573,12 @@ dependencies = [
  "regex",
  "reqwest",
  "rfd",
- "serde",
  "serde_json",
  "sha1",
  "sha2",
  "tar",
  "tokio",
  "urlencoding",
- "uuid",
  "zip",
 ]
 
@@ -1936,16 +1934,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "md-5"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
-dependencies = [
- "cfg-if",
- "digest",
 ]
 
 [[package]]
@@ -3695,7 +3683,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "js-sys",
- "md-5",
  "serde_core",
  "wasm-bindgen",
 ]

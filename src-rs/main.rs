@@ -9,7 +9,7 @@ mod shader;
 mod theme;
 mod ui;
 
-use config::{find_target, TARGETS};
+use config::find_target;
 use serde_json::json;
 use std::env;
 use std::path::PathBuf;
@@ -106,8 +106,10 @@ fn main() {
 }
 
 fn run_self_test() -> Result<(), String> {
-    if TARGETS.len() != 3 {
-        return Err("Expected 3 targets".to_string());
+    for expected in ["1.21.4", "1.21.11", "26.2"] {
+        if find_target(expected).is_none() {
+            return Err(format!("Expected target {expected} to be present"));
+        }
     }
     let mp = launcher::maven_path("org.ow2.asm:asm:9.10.1")?;
     if mp != "org/ow2/asm/asm/9.10.1/asm-9.10.1.jar" {
@@ -290,17 +292,34 @@ mod tests {
 
     #[test]
     fn test_installed_mods_list_toggle_delete() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
         let root = env::temp_dir().join(format!("collective-mods-test-{}", std::process::id()));
         let mods_dir = root.join("1.21.11").join("mods");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&mods_dir).unwrap();
 
-        std::fs::write(mods_dir.join("collective.jar"), b"builtin").unwrap();
+        let mut builtin_jar =
+            zip::ZipWriter::new(std::fs::File::create(mods_dir.join("collective.jar")).unwrap());
+        builtin_jar
+            .start_file("fabric.mod.json", SimpleFileOptions::default())
+            .unwrap();
+        builtin_jar.write_all(br#"{"id":"collective"}"#).unwrap();
+        builtin_jar.finish().unwrap();
         std::fs::write(mods_dir.join("sodium.jar"), b"user-mod").unwrap();
+        std::fs::write(mods_dir.join("fabric-api.jar"), b"conflicting-mod").unwrap();
 
         let items =
             modrinth::list_installed_content(&root, "1.21.11", modrinth::ContentKind::Mod).unwrap();
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 3);
+        let conflict = items
+            .iter()
+            .find(|m| m.filename == "fabric-api.jar")
+            .unwrap();
+        assert!(!conflict.managed);
+        modrinth::delete_installed_mod(&root, conflict).unwrap();
+        assert!(!mods_dir.join("fabric-api.jar").exists());
         let user_mod = items.iter().find(|m| m.filename == "sodium.jar").unwrap();
         assert!(!user_mod.managed);
         assert!(user_mod.enabled);
@@ -312,6 +331,10 @@ mod tests {
         assert!(builtin.managed);
         assert!(modrinth::toggle_installed_mod(&root, builtin).is_err());
 
+        let (running, _) = lock::RunningGameGuard::acquire_shared(&root, "1.21.11").unwrap();
+        assert!(modrinth::toggle_installed_mod(&root, user_mod).is_err());
+        assert!(modrinth::delete_installed_mod(&root, user_mod).is_err());
+        drop(running);
         let now_enabled = modrinth::toggle_installed_mod(&root, user_mod).unwrap();
         assert!(!now_enabled);
         assert!(mods_dir.join("sodium.jar.disabled").is_file());
@@ -325,6 +348,83 @@ mod tests {
         assert!(!disabled_mod.enabled);
         modrinth::delete_installed_mod(&root, disabled_mod).unwrap();
         assert!(!mods_dir.join("sodium.jar.disabled").exists());
+
+        std::fs::write(mods_dir.join("UpperCase.JAR.DISABLED"), b"user-mod").unwrap();
+        let upper_items =
+            modrinth::list_installed_content(&root, "1.21.11", modrinth::ContentKind::Mod).unwrap();
+        let upper_mod = upper_items
+            .iter()
+            .find(|m| m.filename == "UpperCase.JAR.DISABLED")
+            .unwrap();
+        assert!(!upper_mod.enabled);
+        assert_eq!(upper_mod.name, "UpperCase");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_launch_metadata_uses_local_cache_without_network() {
+        let root = env::temp_dir().join(format!("collective-metadata-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = find_target("1.21.11").unwrap();
+        let version = json!({
+            "id": target.mc,
+            "downloads": { "client": { "url": "https://example.invalid/client.jar", "sha1": "0".repeat(40) } },
+            "assetIndex": { "url": "https://example.invalid/assets.json", "sha1": "0".repeat(40) },
+            "libraries": []
+        });
+        let profile = json!({ "mainClass": "KnotClient", "libraries": [] });
+        let cache = root.join(format!("launch-metadata-{}.json", target.loader));
+        std::fs::write(&cache, serde_json::to_vec(&(&version, &profile)).unwrap()).unwrap();
+
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .build()
+            .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            rt.block_on(launcher::load_launch_metadata(&http, &root, target))
+                .unwrap(),
+            (version.clone(), profile.clone())
+        );
+        // A cache older than the TTL must be refreshed; when the network is down the stale
+        // cache is still served instead of failing the launch.
+        let two_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600);
+        let f = std::fs::File::options().write(true).open(&cache).unwrap();
+        f.set_modified(two_days_ago).unwrap();
+        drop(f);
+        assert_eq!(
+            rt.block_on(launcher::load_launch_metadata(&http, &root, target))
+                .unwrap(),
+            (version, profile)
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn test_fetch_file_without_checksums_reuses_existing_file() {
+        let root = env::temp_dir().join(format!("collective-nohash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("intermediary.jar");
+        std::fs::write(&dest, b"already-here").unwrap();
+
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .build()
+            .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // No sha1/sha256 (as for Fabric intermediary/loader): must not re-download.
+        rt.block_on(launcher::fetch_file(
+            &http,
+            "https://example.invalid/x.jar",
+            &dest,
+            "",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"already-here");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -509,6 +609,7 @@ mod tests {
                         Ok(v)
                     }
                 },
+                |_| {},
             )
             .await;
 
@@ -549,6 +650,7 @@ mod tests {
                         Ok(v)
                     }
                 },
+                |_| {},
             )
             .await;
 
@@ -578,6 +680,19 @@ mod tests {
 
         launcher::validate_client_jar(&jar_path, "1.21.11").unwrap();
         assert!(launcher::validate_client_jar(&jar_path, "1.21.4").is_err());
+
+        let range_jar = root.join("collective-range.jar");
+        {
+            let file = std::fs::File::create(&range_jar).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"id":"collective","depends":{"minecraft":">=1.21.4 <1.21.5"}}"#)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        launcher::validate_client_jar(&range_jar, "1.21.4").unwrap();
+        assert!(launcher::validate_client_jar(&range_jar, "1.21.11").is_err());
 
         assert!(config::managed_file_allows_id(
             "baritone.jar",
@@ -687,9 +802,10 @@ mod tests {
         use zip::write::SimpleFileOptions;
 
         assert_eq!(
-            launcher::split_cli_args(" -XX:+UseG1GC   \"-Dfoo=bar baz\"  -Dx=1 "),
+            launcher::split_cli_args(" -XX:+UseG1GC   \"-Dfoo=bar baz\"  -Dx=1 ").unwrap(),
             vec!["-XX:+UseG1GC", "-Dfoo=bar baz", "-Dx=1"]
         );
+        assert!(launcher::split_cli_args(r#"-Dfoo="bar"#).is_err());
         assert_eq!(launcher::gc_preset_flags("ZGC"), &["-XX:+UseZGC"]);
         assert!(launcher::gc_preset_flags("Авто").is_empty());
         assert!(launcher::is_newer_version("v1.2.0", "1.1.0"));
@@ -708,6 +824,15 @@ mod tests {
         std::fs::write(&log_file, lines).unwrap();
         let tail = launcher::read_log_tail(&log_file, 5);
         assert_eq!(tail, "line 36\nline 37\nline 38\nline 39\nline 40");
+        std::fs::write(
+            &log_file,
+            format!("{}\nfinal one\nfinal two\n", "x".repeat(120_000)),
+        )
+        .unwrap();
+        assert_eq!(
+            launcher::read_log_tail(&log_file, 2),
+            "final one\nfinal two"
+        );
 
         std::fs::write(g1.join("options.txt"), "fov:90\n").unwrap();
         let shader_zip = g1.join("shaderpacks").join("testshader.zip");
@@ -733,6 +858,21 @@ mod tests {
                 .unwrap();
         assert_eq!(shaders.len(), 1);
         assert_eq!(shaders[0].icon_entry.as_deref(), Some("pack.png"));
+        let active_shader = g2.join("shaderpacks").join("testshader.zip");
+        assert!(!modrinth::toggle_installed_mod(&root, &shaders[0]).unwrap());
+        launcher::sync_shared_before_launch(&root, &g2);
+        assert!(!active_shader.exists());
+        let disabled_shaders =
+            modrinth::list_installed_content(&root, "1.21.11", modrinth::ContentKind::Shader)
+                .unwrap();
+        assert_eq!(disabled_shaders.len(), 1);
+        modrinth::delete_installed_mod(&root, &disabled_shaders[0]).unwrap();
+        launcher::sync_shared_before_launch(&root, &g2);
+        assert!(!active_shader.exists());
+        assert!(shader_zip.is_file());
+        std::fs::remove_file(&shader_zip).unwrap();
+        launcher::sync_shared_before_launch(&root, &g1);
+        assert!(!shader_zip.exists());
         assert!(
             modrinth::search_facets(modrinth::ContentKind::Shader, "1.21.11")
                 .contains("project_type:shader")
@@ -743,5 +883,61 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_copy_if_newer_preserves_mtime_and_stops_ping_pong() {
+        let root =
+            std::env::temp_dir().join(format!("collective-mtime-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("shared").join("pack.zip");
+        let dst = root.join("1.21.11").join("resourcepacks").join("pack.zip");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"pack-bytes").unwrap();
+        // Make the source look one hour old so a fresh copy is unambiguously "newer".
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let f = std::fs::File::options().write(true).open(&src).unwrap();
+        f.set_modified(old).unwrap();
+        drop(f);
+
+        launcher::copy_if_newer(&src, &dst);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"pack-bytes");
+        let src_m = std::fs::metadata(&src).unwrap().modified().unwrap();
+        let dst_m = std::fs::metadata(&dst).unwrap().modified().unwrap();
+        assert_eq!(
+            src_m, dst_m,
+            "mtime must be preserved, otherwise the pack is copied back"
+        );
+
+        // The reverse direction must now be a no-op (this is the ping-pong that used to happen).
+        launcher::copy_if_newer(&dst, &src);
+        assert_eq!(std::fs::metadata(&src).unwrap().modified().unwrap(), old);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_symlink_target_is_safe() {
+        use std::path::Path;
+        let dest = PathBuf::from("/tmp/java-extract");
+        let link = dest.join("lib").join("link");
+        // Relative, staying inside the extraction root.
+        assert!(java::symlink_target_is_safe(
+            &link,
+            Path::new("../legal/lib.so"),
+            &dest
+        ));
+        // Absolute targets and escapes must be rejected.
+        assert!(!java::symlink_target_is_safe(
+            &link,
+            Path::new("/etc/passwd"),
+            &dest
+        ));
+        assert!(!java::symlink_target_is_safe(
+            &link,
+            Path::new("../../../../etc"),
+            &dest
+        ));
     }
 }

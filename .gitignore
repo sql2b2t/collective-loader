@@ -9,3 +9,6 @@ prototype/
 *.patch
 *.log
 .DS_Store
+# Downloaded client JARs (place them in client-jars/ next to the binary or ~/.collective-launcher)
+client-jars/*.jar
+.zwork/

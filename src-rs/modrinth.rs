@@ -1,5 +1,5 @@
 use crate::config::{find_target, managed_file_allows_id, managed_files, managed_ids};
-use crate::launcher::{fabric_mod_id, fetch_file};
+use crate::launcher::{fabric_mod_id, fetch_file, pack_sync_state};
 use crate::lock::{with_install_lock, with_install_lock_async, RunningGameGuard};
 use regex::Regex;
 use reqwest::Client;
@@ -96,6 +96,17 @@ fn modrinth_http() -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(40))
+        .user_agent("collective-local-launcher/1.0 (Modrinth client)")
+        .build()
+        .map_err(|e| format!("Ошибка HTTP-клиента Modrinth: {e}"))
+}
+
+/// Client for CDN downloads: no overall timeout (large mods on slow links would otherwise be
+/// cut mid-transfer), only a read/idle timeout.
+fn modrinth_download_http() -> Result<Client, String> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
         .user_agent("collective-local-launcher/1.0 (Modrinth client)")
         .build()
         .map_err(|e| format!("Ошибка HTTP-клиента Modrinth: {e}"))
@@ -203,14 +214,16 @@ fn sha512_file(path: &Path) -> Result<String, String> {
 
 /// Resolve transitive required dependencies using an abstract version-metadata fetcher,
 /// enforcing version_id consistency across all dependency edges while avoiding cycles.
-pub async fn resolve_dependencies_with<F, Fut>(
+pub async fn resolve_dependencies_with<F, Fut, R>(
     root_project: &str,
     mc: &str,
     mut fetch_version: F,
+    mut report: R,
 ) -> Result<Vec<PlannedFile>, String>
 where
     F: FnMut(String, Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
+    R: FnMut(&str),
 {
     let builtin = builtin_ids();
     let managed = managed_files();
@@ -264,6 +277,15 @@ where
 
         if let Some(deps) = ver["dependencies"].as_array() {
             for dep in deps {
+                match dep["dependency_type"].as_str() {
+                    Some("disables") | Some("incompatible") => {
+                        if let Some(name) = dep["project_id"].as_str() {
+                            report(&format!("Внимание: {id} несовместим с проектом {name}"));
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 if dep["dependency_type"].as_str() == Some("required") {
                     let dep_pid = dep["project_id"].as_str().unwrap_or("").trim();
                     let dep_vid = dep["version_id"].as_str().unwrap_or("").trim();
@@ -417,6 +439,7 @@ where
         .to_string();
 
     let target_dir = root.join(mc).join(kind.folder_name());
+    let http = modrinth_download_http()?;
     with_install_lock_async(root, || async {
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("Не удалось создать папку {}: {e}", target_dir.display()))?;
@@ -449,6 +472,10 @@ where
         }
         fs::rename(&staged, &dest)
             .map_err(|e| format!("Не удалось переместить {filename}: {e}"))?;
+        // The user (re)installed this pack explicitly: lift any earlier "deleted here" marker so the
+        // shared<->profile sync does not keep skipping it forever.
+        let _ =
+            fs::remove_file(pack_sync_state(&root.join(mc), kind.folder_name()).join(&filename));
         report(&format!("Установлено: {title}"));
         Ok(())
     })
@@ -471,38 +498,45 @@ where
     }
 
     let http = modrinth_http()?;
-    let planned = resolve_dependencies_with(project, mc, |id, version_id| {
-        let http = http.clone();
-        async move {
-            if let Some(vid) = version_id {
-                get_json(&http, &format!("/version/{}", urlencoding::encode(&vid))).await
-            } else {
-                let loaders = urlencoding::encode("[\"fabric\"]");
-                let gvs_raw = format!("[\"{mc}\"]");
-                let gvs = urlencoding::encode(&gvs_raw);
-                let list = get_json(
-                    &http,
-                    &format!(
-                        "/project/{}/version?loaders={loaders}&game_versions={gvs}",
-                        urlencoding::encode(&id)
-                    ),
-                )
-                .await?;
-                let arr = list
-                    .as_array()
-                    .ok_or_else(|| format!("Нет совместимой версии мода {id} для {mc} / Fabric"))?;
-                arr.iter()
-                    .find(|v| v["version_type"].as_str() == Some("release"))
-                    .or_else(|| arr.first())
-                    .cloned()
-                    .ok_or_else(|| format!("Нет совместимой версии мода {id} для {mc} / Fabric"))
+    let planned = resolve_dependencies_with(
+        project,
+        mc,
+        |id, version_id| {
+            let http = http.clone();
+            async move {
+                if let Some(vid) = version_id {
+                    get_json(&http, &format!("/version/{}", urlencoding::encode(&vid))).await
+                } else {
+                    let loaders = urlencoding::encode("[\"fabric\"]");
+                    let gvs_raw = format!("[\"{mc}\"]");
+                    let gvs = urlencoding::encode(&gvs_raw);
+                    let list = get_json(
+                        &http,
+                        &format!(
+                            "/project/{}/version?loaders={loaders}&game_versions={gvs}",
+                            urlencoding::encode(&id)
+                        ),
+                    )
+                    .await?;
+                    let arr = list.as_array().ok_or_else(|| {
+                        format!("Нет совместимой версии мода {id} для {mc} / Fabric")
+                    })?;
+                    arr.iter()
+                        .find(|v| v["version_type"].as_str() == Some("release"))
+                        .or_else(|| arr.first())
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("Нет совместимой версии мода {id} для {mc} / Fabric")
+                        })
+                }
             }
-        }
-    })
+        },
+        |msg| report(msg),
+    )
     .await?;
 
     let mods_dir = root.join(mc).join("mods");
-    let http_dl = http.clone();
+    let http_dl = modrinth_download_http()?;
 
     // Hold async install lock for the entire check + staging download + atomic commit
     // so concurrent installations cannot collide or delete each other's staging directories.
@@ -516,6 +550,19 @@ where
         let existing = list_jars(&mods_dir)?;
         let mut existing_by_name: HashMap<String, PathBuf> = HashMap::new();
         let mut existing_hashes: HashSet<String> = HashSet::new();
+
+        // Hash every installed jar (can be hundreds of MB) on the blocking pool, not on a tokio worker.
+        let existing_for_hash = existing.clone();
+        let hashed = tokio::task::spawn_blocking(move || -> Result<HashSet<String>, String> {
+            let mut out = HashSet::new();
+            for path in &existing_for_hash {
+                out.insert(sha512_file(path)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| format!("Ошибка задачи хеширования: {e}"))??;
+        existing_hashes.extend(hashed);
 
         for path in &existing {
             let fname = path
@@ -533,7 +580,6 @@ where
                 }
             }
             existing_by_name.insert(lower, path.clone());
-            existing_hashes.insert(sha512_file(path)?);
         }
 
         let pending: Vec<PlannedFile> = planned
@@ -688,11 +734,18 @@ fn read_fabric_meta(path: &Path) -> (String, String, String, Option<String>) {
     let Ok(mut archive) = zip::ZipArchive::new(file) else {
         return (String::new(), String::new(), String::new(), None);
     };
-    let Ok(mut entry) = archive.by_name("fabric.mod.json") else {
+    let Ok(entry) = archive.by_name("fabric.mod.json") else {
         return (String::new(), String::new(), String::new(), None);
     };
+    if entry.size() > crate::launcher::MAX_FABRIC_MOD_JSON_BYTES {
+        return (String::new(), String::new(), String::new(), None);
+    }
     let mut text = String::new();
-    if entry.read_to_string(&mut text).is_err() {
+    if entry
+        .take(crate::launcher::MAX_FABRIC_MOD_JSON_BYTES)
+        .read_to_string(&mut text)
+        .is_err()
+    {
         return (String::new(), String::new(), String::new(), None);
     }
     let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -744,8 +797,6 @@ pub fn list_installed_content(
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let managed = managed_files();
-    let reserved = managed_ids();
     let mut mods = Vec::new();
     let entries =
         fs::read_dir(&dir).map_err(|e| format!("Не удалось прочитать {}: {e}", dir.display()))?;
@@ -777,16 +828,11 @@ pub fn list_installed_content(
         };
         if kind == ContentKind::Mod {
             let (mod_id, meta_name, version, icon_entry) = read_fabric_meta(&path);
-            let base_lower = lower.strip_suffix(".disabled").unwrap_or(&lower);
-            let is_managed = managed.contains_key(base_lower)
-                || (!mod_id.is_empty() && reserved.contains(mod_id.to_lowercase().as_str()));
+            let base = enabled_filename(fname, enabled);
+            let managed = base == base.to_ascii_lowercase()
+                && managed_file_allows_id(base, Some(&mod_id.to_ascii_lowercase()));
             let display_name = if meta_name.is_empty() {
-                fname
-                    .strip_suffix(".disabled")
-                    .unwrap_or(fname)
-                    .strip_suffix(".jar")
-                    .unwrap_or(fname)
-                    .to_string()
+                strip_ext_ci(base, ext).to_string()
             } else {
                 meta_name
             };
@@ -797,15 +843,11 @@ pub fn list_installed_content(
                 version,
                 icon_entry,
                 enabled,
-                managed: is_managed,
+                managed,
             });
         } else {
-            let display_name = fname
-                .strip_suffix(".disabled")
-                .unwrap_or(fname)
-                .strip_suffix(".zip")
-                .unwrap_or(fname)
-                .to_string();
+            let base = enabled_filename(fname, enabled);
+            let display_name = strip_ext_ci(base, ext).to_string();
             let icon_entry = pack_has_icon(&path);
             mods.push(InstalledMod {
                 filename: fname.to_string(),
@@ -826,40 +868,109 @@ pub fn list_installed_content(
     Ok(mods)
 }
 
-pub fn toggle_installed_mod(root: &Path, item: &InstalledMod) -> Result<bool, String> {
-    if item.managed {
-        return Err("Встроенные моды сборки нельзя отключать".to_string());
+fn strip_ext_ci<'a>(filename: &'a str, ext: &str) -> &'a str {
+    if filename.len() >= ext.len()
+        && filename[filename.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    {
+        &filename[..filename.len() - ext.len()]
+    } else {
+        filename
     }
+}
+
+fn enabled_filename(filename: &str, enabled: bool) -> &str {
+    if !enabled && filename.to_ascii_lowercase().ends_with(".disabled") {
+        &filename[..filename.len() - ".disabled".len()]
+    } else {
+        filename
+    }
+}
+
+fn check_installed_mod_mutation(root: &Path, item: &InstalledMod) -> Result<(), String> {
+    if item.managed {
+        return Err("Встроенные моды сборки нельзя изменять".to_string());
+    }
+    let Some(folder) = item.path.parent() else {
+        return Err("Некорректный путь файла".to_string());
+    };
+    if folder.file_name().and_then(|name| name.to_str()) == Some("mods") {
+        let mc = folder
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .ok_or("Не удалось определить профиль мода")?;
+        RunningGameGuard::ensure_not_running(root, mc)?;
+    }
+    Ok(())
+}
+
+pub fn toggle_installed_mod(root: &Path, item: &InstalledMod) -> Result<bool, String> {
     with_install_lock(root, || {
-        let Some(parent) = item.path.parent() else {
-            return Err("Некорректный путь мода".to_string());
-        };
+        check_installed_mod_mutation(root, item)?;
         let new_name = if item.enabled {
             format!("{}.disabled", item.filename)
         } else {
-            item.filename
-                .strip_suffix(".disabled")
-                .map(|s| s.to_string())
-                .ok_or_else(|| "Некорректное имя отключённого мода".to_string())?
+            enabled_filename(&item.filename, false).to_string()
         };
-        let target = parent.join(new_name);
+        let target = item.path.with_file_name(new_name);
         if target.exists() {
             return Err(format!("Файл {} уже существует", target.display()));
         }
         fs::rename(&item.path, &target)
-            .map_err(|e| format!("Не удалось переименовать мод: {e}"))?;
+            .map_err(|e| format!("Не удалось переименовать файл: {e}"))?;
         Ok(!item.enabled)
     })
 }
 
 pub fn delete_installed_mod(root: &Path, item: &InstalledMod) -> Result<(), String> {
-    if item.managed {
-        return Err("Встроенные моды сборки нельзя удалять".to_string());
-    }
     with_install_lock(root, || {
-        if item.path.is_file() {
-            fs::remove_file(&item.path)
-                .map_err(|e| format!("Не удалось удалить {}: {e}", item.filename))?;
+        check_installed_mod_mutation(root, item)?;
+        if !item.path.is_file() {
+            return Ok(());
+        }
+
+        // Keep a per-profile exclusion so shared packs cannot be restored after deletion.
+        let folder = item.path.parent().ok_or("Некорректный путь файла")?;
+        let mut new_marker = None;
+        if let Some(kind @ ("resourcepacks" | "shaderpacks")) =
+            folder.file_name().and_then(|name| name.to_str())
+        {
+            let profile = folder.parent().ok_or("Некорректный путь профиля")?;
+            // Only a pack that really lives in shared/ needs an exclusion; deleting a user's own
+            // file must not block a same-named pack from ever being imported later.
+            let in_shared = root
+                .join("shared")
+                .join(kind)
+                .join(enabled_filename(&item.filename, item.enabled))
+                .is_file();
+            let exclusions = if in_shared {
+                Some(pack_sync_state(profile, kind))
+            } else {
+                None
+            };
+            if let Some(exclusions) = exclusions {
+                fs::create_dir_all(&exclusions)
+                    .map_err(|e| format!("Не удалось создать папку исключений для паков: {e}"))?;
+                let marker = exclusions.join(enabled_filename(&item.filename, item.enabled));
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&marker)
+                {
+                    Ok(_) => new_marker = Some(marker),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && marker.is_file() => {
+                    }
+                    Err(e) => {
+                        return Err(format!("Не удалось исключить пак из синхронизации: {e}"))
+                    }
+                }
+            }
+        }
+        if let Err(e) = fs::remove_file(&item.path) {
+            if let Some(marker) = new_marker {
+                let _ = fs::remove_file(marker);
+            }
+            return Err(format!("Не удалось удалить {}: {e}", item.filename));
         }
         Ok(())
     })

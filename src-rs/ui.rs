@@ -22,6 +22,27 @@ use tokio::runtime::Runtime;
 
 const LOGO_BYTES: &[u8] = include_bytes!("../ui/collective-logo.png");
 const ICON_BYTES: &[u8] = include_bytes!("../ui/icon.png");
+/// How long a failed icon download is remembered before trying again.
+const ICON_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// Expands a leading `~` / `~user` to the home directory (users type it in the path field;
+/// `fs::canonicalize` would otherwise create a literal `~` folder in the cwd).
+fn expand_tilde(input: &str) -> String {
+    if input == "~" {
+        return dirs::home_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| input.to_string());
+    }
+    if let Some(rest) = input
+        .strip_prefix("~/")
+        .or_else(|| input.strip_prefix("~\\"))
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().to_string();
+        }
+    }
+    input.to_string()
+}
 
 struct TextFieldOpts<'a> {
     id: &'static str,
@@ -63,6 +84,13 @@ enum UiEvent {
         err: String,
     },
     ModInstallDone(Result<(), String>),
+    ModChangeDone(Result<String, String>),
+    InstalledModsLoaded {
+        generation: u64,
+        mc: String,
+        kind: ContentKind,
+        result: Result<Vec<InstalledMod>, String>,
+    },
     IconLoaded {
         url: String,
         image: Option<ColorImage>,
@@ -252,6 +280,8 @@ struct CollectiveApp {
     search_generation: u64,
     mod_more_enabled: bool,
     icon_cache: HashMap<String, Option<TextureHandle>>,
+    icon_retry_at: HashMap<String, Instant>,
+    installed_mods_generation: u64,
     icon_inflight: HashSet<String>,
 
     // Settings tab
@@ -320,7 +350,8 @@ impl CollectiveApp {
         let username = props.get("username", "Player");
         let java_mode_custom = props.get("javaMode", "auto") == "custom";
         let java_path = props.get("java", "");
-        let max_ram_mb = java::system_ram_mb().max(4096);
+        // Never offer more RAM than the machine has; keep at least the slider minimum.
+        let max_ram_mb = java::system_ram_mb().clamp(1024, 65536);
         let ram_mb = props
             .get("ramMb", "3072")
             .parse::<u32>()
@@ -390,6 +421,8 @@ impl CollectiveApp {
             search_generation: 0,
             mod_more_enabled: false,
             icon_cache: HashMap::new(),
+            icon_retry_at: HashMap::new(),
+            installed_mods_generation: 0,
             icon_inflight: HashSet::new(),
             username,
             java_mode_custom,
@@ -545,19 +578,57 @@ impl CollectiveApp {
                         self.error_modal = Some(e);
                     }
                 }
+                UiEvent::ModChangeDone(res) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    self.refresh_installed_mods();
+                    match res {
+                        Ok(message) => self.mods_status = message,
+                        Err(err) => self.error_modal = Some(err),
+                    }
+                }
+                UiEvent::InstalledModsLoaded {
+                    generation,
+                    mc,
+                    kind,
+                    result,
+                } => {
+                    // Ignore a stale answer if the user already switched version/tab or refreshed meanwhile.
+                    if generation == self.installed_mods_generation
+                        && mc == self.mod_mc
+                        && kind == self.mod_kind
+                    {
+                        match result {
+                            Ok(list) => {
+                                if self.mods_status == "Обновление списка…" {
+                                    self.mods_status = format!("Установлено: {}", list.len());
+                                }
+                                self.installed_mods = list;
+                            }
+                            Err(e) => self.mods_status = e,
+                        }
+                    }
+                }
                 UiEvent::IconLoaded { url, image } => {
                     self.icon_inflight.remove(&url);
-                    let tex = image.map(|img| {
-                        ctx.load_texture(
-                            format!("mod_icon_{url}"),
-                            img,
-                            egui::TextureOptions::LINEAR,
-                        )
-                    });
                     if self.icon_cache.len() > 120 {
                         self.icon_cache.clear();
                     }
-                    self.icon_cache.insert(url, tex);
+                    match image {
+                        // Cache decoded textures; a network/decode failure is remembered only briefly
+                        // so a flaky connection does not leave the catalog icon-less until restart.
+                        Some(img) => {
+                            let tex = ctx.load_texture(
+                                format!("mod_icon_{url}"),
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.icon_cache.insert(url, Some(tex));
+                        }
+                        None => {
+                            self.icon_retry_at
+                                .insert(url, Instant::now() + ICON_RETRY_AFTER);
+                        }
+                    }
                 }
             }
         }
@@ -567,7 +638,8 @@ impl CollectiveApp {
         let Some(target) = find_target(&self.selected_mc) else {
             return;
         };
-        let dir = self.install_dir.trim();
+        let dir = expand_tilde(self.install_dir.trim());
+        let dir = dir.as_str();
         if dir.is_empty() {
             self.error_modal = Some("Укажи каталог установки.".to_string());
             return;
@@ -760,12 +832,7 @@ impl CollectiveApp {
         };
         let version = self.mod_mc.clone();
         let kind = self.mod_kind;
-        let dir = self.install_dir.trim();
-        let root = if dir.is_empty() {
-            default_root_dir()
-        } else {
-            PathBuf::from(dir)
-        };
+        let root = self.mods_root_dir();
 
         self.prep_tasks += 1;
         self.status = format!("Установка {}…", entry.title);
@@ -788,6 +855,14 @@ impl CollectiveApp {
         if url.is_empty() || self.icon_cache.contains_key(url) || self.icon_inflight.contains(url) {
             return;
         }
+        if self
+            .icon_retry_at
+            .get(url)
+            .is_some_and(|t| Instant::now() < *t)
+        {
+            return;
+        }
+        self.icon_retry_at.remove(url);
         if !(url.starts_with("https://cdn.modrinth.com/")
             || url.starts_with("https://cdn-raw.modrinth.com/"))
         {
@@ -890,7 +965,7 @@ impl CollectiveApp {
     }
 
     fn mods_root_dir(&self) -> PathBuf {
-        let dir = self.install_dir.trim();
+        let dir = expand_tilde(self.install_dir.trim());
         if dir.is_empty() {
             default_root_dir()
         } else {
@@ -899,11 +974,22 @@ impl CollectiveApp {
     }
 
     fn refresh_installed_mods(&mut self) {
+        // Opens every jar to read fabric.mod.json: keep that off the UI thread.
         let root = self.mods_root_dir();
-        match modrinth::list_installed_content(&root, &self.mod_mc, self.mod_kind) {
-            Ok(list) => self.installed_mods = list,
-            Err(e) => self.mods_status = e,
-        }
+        let mc = self.mod_mc.clone();
+        let kind = self.mod_kind;
+        let tx = self.tx.clone();
+        self.installed_mods_generation = self.installed_mods_generation.wrapping_add(1);
+        let generation = self.installed_mods_generation;
+        self.rt.spawn_blocking(move || {
+            let result = modrinth::list_installed_content(&root, &mc, kind);
+            tx.send(UiEvent::InstalledModsLoaded {
+                generation,
+                mc,
+                kind,
+                result,
+            });
+        });
     }
 
     fn refresh_game_log(&mut self) {
@@ -1606,6 +1692,23 @@ impl eframe::App for CollectiveApp {
                 }
             }
         }
+        // A running Minecraft is awaited from a `spawn_blocking` task. Dropping the runtime the
+        // normal way blocks *forever* until that task (i.e. the game) exits, so the launcher
+        // process would linger invisibly after its window is gone. Shut down in the background
+        // instead: the game keeps running, the launcher exits immediately.
+        let old_rt = std::mem::replace(
+            &mut self.rt,
+            Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("current-thread runtime"),
+            ),
+        );
+        match Arc::try_unwrap(old_rt) {
+            Ok(rt) => rt.shutdown_background(),
+            // Any other holder keeps the runtime alive; nothing to do here then.
+            Err(rt) => std::mem::forget(rt),
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1636,7 +1739,10 @@ impl eframe::App for CollectiveApp {
                 self.shader_mouse[0] += (target_mx - self.shader_mouse[0]) * k;
                 self.shader_mouse[1] += (target_my - self.shader_mouse[1]) * k;
             }
-            ctx.request_repaint_after(Duration::from_millis(16));
+            let focused = ctx.input(|i| i.focused);
+            if focused || self.prep_tasks > 0 {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
         } else {
             self.shader_pulse = 0.0;
         }
@@ -2446,7 +2552,7 @@ impl CollectiveApp {
                                                     if tonal_button(
                                                         ui,
                                                         toggle_lbl,
-                                                        true,
+                                                        self.prep_tasks == 0,
                                                         Vec2::new(48.0, 28.0),
                                                         self.reduce_motion,
                                                         theme,
@@ -2458,7 +2564,7 @@ impl CollectiveApp {
                                                     if tonal_button(
                                                         ui,
                                                         "×",
-                                                        true,
+                                                        self.prep_tasks == 0,
                                                         Vec2::new(28.0, 28.0),
                                                         self.reduce_motion,
                                                         theme,
@@ -2475,29 +2581,35 @@ impl CollectiveApp {
                     }
                 });
 
-            if let Some(item) = action_toggle {
+            if let Some((item, delete)) = action_toggle
+                .map(|item| (item, false))
+                .or_else(|| action_delete.map(|item| (item, true)))
+            {
                 let root = self.mods_root_dir();
-                match modrinth::toggle_installed_mod(&root, &item) {
-                    Ok(now_enabled) => {
-                        self.refresh_installed_mods();
-                        self.mods_status = if now_enabled {
-                            format!("Включён: {}", item.name)
+                let tx = self.tx.clone();
+                self.prep_tasks += 1;
+                self.mods_status = format!("Изменение: {}…", item.name);
+                self.rt.spawn_blocking(move || {
+                    // A panic must still produce an event, otherwise `prep_tasks` never returns
+                    // to zero and every action button stays disabled until restart.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if delete {
+                            modrinth::delete_installed_mod(&root, &item)
+                                .map(|()| format!("Удалён: {}", item.name))
                         } else {
-                            format!("Отключён: {}", item.name)
-                        };
-                    }
-                    Err(e) => self.error_modal = Some(e),
-                }
-            }
-            if let Some(item) = action_delete {
-                let root = self.mods_root_dir();
-                match modrinth::delete_installed_mod(&root, &item) {
-                    Ok(()) => {
-                        self.refresh_installed_mods();
-                        self.mods_status = format!("Удалён: {}", item.name);
-                    }
-                    Err(e) => self.error_modal = Some(e),
-                }
+                            modrinth::toggle_installed_mod(&root, &item).map(|enabled| {
+                                let status = if enabled {
+                                    "Включён"
+                                } else {
+                                    "Отключён"
+                                };
+                                format!("{status}: {}", item.name)
+                            })
+                        }
+                    }))
+                    .unwrap_or_else(|_| Err("Внутренняя ошибка при изменении мода".to_string()));
+                    tx.send(UiEvent::ModChangeDone(result));
+                });
             }
 
             if tonal_button(
@@ -2510,8 +2622,8 @@ impl CollectiveApp {
             )
             .clicked()
             {
+                self.mods_status = "Обновление списка…".to_string();
                 self.refresh_installed_mods();
-                self.mods_status = format!("Установлено модов: {}", self.installed_mods.len());
             }
             return;
         }
@@ -3089,6 +3201,20 @@ fn request_hyprland_floating(height: u32) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn test_expand_tilde() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde("~"), home.to_string_lossy());
+        assert_eq!(
+            expand_tilde("~/collective"),
+            home.join("collective").to_string_lossy()
+        );
+        assert_eq!(expand_tilde("/opt/mc"), "/opt/mc");
+        assert_eq!(expand_tilde(""), "");
+        // `~other` is left untouched (we do not resolve other users' homes).
+        assert_eq!(expand_tilde("~root/x"), "~root/x");
+    }
 
     #[test]
     fn test_event_tx_requests_repaint_wakeup() {
