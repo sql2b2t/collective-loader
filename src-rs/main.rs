@@ -69,18 +69,22 @@ fn main() {
             let user = &args[4];
             let java_path = PathBuf::from(&args[5]);
             let rt = tokio::runtime::Runtime::new().expect("tokio");
-            let client = match rt.block_on(launcher::ensure_client_jar(target.mc, |msg| {
-                println!("{msg}")
-            })) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
-            };
+            let installed = root.join(target.mc).join("mods").join("collective.jar");
+            let client =
+                match rt.block_on(launcher::ensure_client_jar(target.mc, &installed, |msg| {
+                    println!("{msg}")
+                })) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                };
+            let log_path = launcher::new_game_log(&root.join(target.mc));
             let cfg = launcher::LaunchConfig {
                 target,
                 root: &root,
+                resources_root: &root,
                 user,
                 java_path: &java_path,
                 client_jar: &client,
@@ -90,6 +94,7 @@ fn main() {
                 win_width: None,
                 win_height: None,
                 sync_shared: false,
+                log_path: &log_path,
             };
             if let Err(e) = rt.block_on(launcher::run_game(cfg, |msg| println!("{msg}"), || {})) {
                 eprintln!("{e}");
@@ -363,6 +368,28 @@ mod tests {
     }
 
     #[test]
+    fn test_profile_roots_preserve_default_and_isolate_named_profiles() {
+        let root = env::temp_dir().join(format!("collective-profiles-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mc = "1.21.11";
+        assert_eq!(config::profile_root(&root, mc, ""), root);
+        assert!(!config::valid_profile_name("../Other"));
+        let named = config::create_profile(&root, mc, "Мой профиль").unwrap();
+        assert_eq!(named, config::profile_root(&root, mc, "Мой профиль"));
+        assert!(named.file_name().unwrap().len() < 24);
+        assert!(config::create_profile(&root, mc, "мой ПРОФИЛЬ").is_err());
+        std::fs::create_dir(named.with_file_name("unrelated")).unwrap();
+        // Legacy hex-named profile directories keep working.
+        let legacy = named.with_file_name(hex::encode("Старый".as_bytes()));
+        std::fs::create_dir(&legacy).unwrap();
+        assert_eq!(config::profile_root(&root, mc, "Старый"), legacy);
+        assert_eq!(config::list_profiles(&root, mc), ["Мой профиль", "Старый"]);
+        assert!(config::list_profiles(&root, "1.21.4").is_empty());
+        assert_ne!(named, config::profile_root(&root, mc, "Другой"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn test_launch_metadata_uses_local_cache_without_network() {
         let root = env::temp_dir().join(format!("collective-metadata-test-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -383,7 +410,7 @@ mod tests {
             .unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         assert_eq!(
-            rt.block_on(launcher::load_launch_metadata(&http, &root, target))
+            rt.block_on(launcher::load_launch_metadata(&http, &root, target, false))
                 .unwrap(),
             (version.clone(), profile.clone())
         );
@@ -395,7 +422,7 @@ mod tests {
         f.set_modified(two_days_ago).unwrap();
         drop(f);
         assert_eq!(
-            rt.block_on(launcher::load_launch_metadata(&http, &root, target))
+            rt.block_on(launcher::load_launch_metadata(&http, &root, target, false))
                 .unwrap(),
             (version, profile)
         );

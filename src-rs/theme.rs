@@ -125,13 +125,38 @@ pub fn mix(a: [u8; 3], b: [u8; 3], amount: f32) -> Color32 {
     rgb_color(mix_rgb(a, b, amount))
 }
 
+const ON_ACCENT_DARK: [u8; 3] = [0x32, 0x15, 0x23];
+const ON_ACCENT_LIGHT: [u8; 3] = [0xff, 0xff, 0xff];
+
+/// WCAG 2.x relative luminance of an sRGB colour (0.0 = black, 1.0 = white).
+pub fn relative_luminance(rgb: [u8; 3]) -> f32 {
+    let lin = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+/// WCAG contrast ratio between two colours (1.0 ..= 21.0).
+pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Text colour for content drawn on the accent: whichever of the dark/white pair gives the
+/// higher WCAG contrast ratio against the accent.
 pub fn on_accent_color(accent: [u8; 3]) -> Color32 {
-    let max_c = accent[0].max(accent[1]).max(accent[2]) as f32 / 255.0;
-    if max_c > 0.62 {
-        Color32::from_rgb(0x32, 0x15, 0x23)
+    let rgb = if contrast_ratio(accent, ON_ACCENT_DARK) >= contrast_ratio(accent, ON_ACCENT_LIGHT) {
+        ON_ACCENT_DARK
     } else {
-        Color32::WHITE
-    }
+        ON_ACCENT_LIGHT
+    };
+    rgb_color(rgb)
 }
 
 #[derive(Clone, Debug)]
@@ -243,5 +268,47 @@ impl ResolvedTheme {
             ..ScrollStyle::floating()
         };
         ctx.set_style(style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luminance_extremes() {
+        assert!(relative_luminance([0, 0, 0]).abs() < 1e-6);
+        assert!((relative_luminance([255, 255, 255]) - 1.0).abs() < 1e-4);
+        assert!((contrast_ratio([0, 0, 0], [255, 255, 255]) - 21.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn on_accent_picks_higher_contrast() {
+        let dark = Color32::from_rgb(0x32, 0x15, 0x23);
+        // Pure blue has a high max channel but is dark: white text reads better.
+        assert_eq!(on_accent_color([0, 0, 255]), Color32::WHITE);
+        // Pure green is bright: dark text.
+        assert_eq!(on_accent_color([0, 255, 0]), dark);
+        assert_eq!(on_accent_color([0x20, 0x20, 0x60]), Color32::WHITE);
+        // All built-in pastel accents get dark text.
+        for (name, _, _, accent, _) in BUILT_IN_THEMES {
+            assert_eq!(on_accent_color(parse_hex(accent).unwrap()), dark, "{name}");
+        }
+        for accent in [
+            [0u8, 0, 255],
+            [0, 255, 0],
+            [255, 0, 0],
+            [128, 128, 128],
+            [0xf4, 0xb3, 0xce],
+        ] {
+            let chosen = on_accent_color(accent);
+            let chosen = [chosen.r(), chosen.g(), chosen.b()];
+            let other = if chosen == ON_ACCENT_DARK {
+                ON_ACCENT_LIGHT
+            } else {
+                ON_ACCENT_DARK
+            };
+            assert!(contrast_ratio(accent, chosen) >= contrast_ratio(accent, other));
+        }
     }
 }

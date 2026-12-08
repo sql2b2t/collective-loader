@@ -88,6 +88,100 @@ pub fn default_root_dir() -> PathBuf {
         .join(".collective-launcher")
 }
 
+pub fn profiles_dir(root: &Path, mc: &str) -> PathBuf {
+    root.join("profiles").join(mc)
+}
+
+/// File inside a profile directory that stores the profile's display name.
+pub const PROFILE_NAME_FILE: &str = "profile-name.txt";
+
+/// Legacy layout: the directory name is the hex-encoded UTF-8 name. Cyrillic names
+/// produced ~190-character folders, which risks MAX_PATH on Windows.
+fn legacy_profile_dir_name(name: &str) -> String {
+    hex::encode(name.as_bytes())
+}
+
+/// Short, deterministic on-disk ID. Case-insensitive so "Test" and "test" collide.
+fn short_profile_dir_name(name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(name.to_lowercase().as_bytes());
+    format!("p-{}", &hex::encode(digest)[..16])
+}
+
+pub fn profile_root(root: &Path, mc: &str, name: &str) -> PathBuf {
+    if name.is_empty() {
+        return root.to_path_buf();
+    }
+    let dir = profiles_dir(root, mc);
+    let legacy = dir.join(legacy_profile_dir_name(name));
+    if legacy.is_dir() {
+        legacy
+    } else {
+        dir.join(short_profile_dir_name(name))
+    }
+}
+
+/// Creates a new named profile directory and records its display name.
+pub fn create_profile(root: &Path, mc: &str, name: &str) -> Result<PathBuf, String> {
+    if !valid_profile_name(name) {
+        return Err("Недопустимое имя профиля".into());
+    }
+    let lower = name.to_lowercase();
+    if list_profiles(root, mc)
+        .iter()
+        .any(|existing| existing.to_lowercase() == lower)
+    {
+        return Err(format!("Профиль «{name}» уже существует"));
+    }
+    let dir = profiles_dir(root, mc).join(short_profile_dir_name(name));
+    fs::create_dir_all(profiles_dir(root, mc))
+        .and_then(|()| fs::create_dir(&dir))
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("Профиль «{name}» уже существует")
+            } else {
+                format!("Не удалось создать профиль: {err}")
+            }
+        })?;
+    if let Err(err) = fs::write(dir.join(PROFILE_NAME_FILE), name.as_bytes()) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(format!("Не удалось создать профиль: {err}"));
+    }
+    Ok(dir)
+}
+
+pub fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 24
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+}
+
+pub fn list_profiles(root: &Path, mc: &str) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(profiles_dir(root, mc))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let encoded = entry.file_name();
+            let raw = encoded.to_str()?;
+            if raw.starts_with("p-") {
+                let name = fs::read_to_string(entry.path().join(PROFILE_NAME_FILE)).ok()?;
+                let name = name.trim().to_string();
+                return (valid_profile_name(&name) && short_profile_dir_name(&name) == raw)
+                    .then_some(name);
+            }
+            let name = String::from_utf8(hex::decode(raw).ok()?).ok()?;
+            (valid_profile_name(&name) && legacy_profile_dir_name(&name) == raw).then_some(name)
+        })
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup_by_key(|name| name.to_lowercase());
+    names
+}
+
 pub fn settings_file_path() -> PathBuf {
     default_root_dir().join("launcher.properties")
 }

@@ -11,7 +11,9 @@ static ASYNC_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>
 fn lock_key(root: &Path) -> Result<(PathBuf, String), String> {
     fs::create_dir_all(root)
         .map_err(|e| format!("Не удалось создать каталог {}: {e}", root.display()))?;
-    let canonical = fs::canonicalize(root)
+    // `dunce` avoids Windows `\\?\C:\...` verbatim paths, which leak into messages and
+    // confuse tools that do not understand them.
+    let canonical = dunce::canonicalize(root)
         .map_err(|e| format!("Не удалось определить путь {}: {e}", root.display()))?;
     let raw = canonical.to_string_lossy().to_string();
     let key = if cfg!(windows) {
@@ -20,6 +22,13 @@ fn lock_key(root: &Path) -> Result<(PathBuf, String), String> {
         raw
     };
     Ok((canonical, key))
+}
+
+/// Returns `true` when both directories map to the same install lock (same canonical path),
+/// e.g. `/a/b` and `/a/./b/` or a symlink to it. Used to avoid re-entering the same
+/// non-reentrant lock.
+pub fn same_lock_root(a: &Path, b: &Path) -> Result<bool, String> {
+    Ok(lock_key(a)?.1 == lock_key(b)?.1)
 }
 
 fn open_lock_file(path: &Path) -> Result<File, String> {
@@ -165,5 +174,28 @@ impl Drop for RunningGameGuard {
         if let Some(f) = self.file.take() {
             let _ = f.unlock();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_lock_root_compares_canonical_paths() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("collective-lockkey-{}-{nanos}", std::process::id()));
+        let a = base.join("a");
+        let b = base.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        assert!(same_lock_root(&a, &base.join(".").join("a")).unwrap());
+        assert!(same_lock_root(&a, &b.join("..").join("a")).unwrap());
+        assert!(!same_lock_root(&a, &b).unwrap());
+        let _ = fs::remove_dir_all(&base);
     }
 }

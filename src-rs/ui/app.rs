@@ -1,0 +1,1345 @@
+//! Application state transitions: background tasks, events, settings and profiles.
+
+use super::*;
+
+impl CollectiveApp {
+    pub(super) fn new(cc: &eframe::CreationContext<'_>, custom_chrome: bool) -> Self {
+        install_ui_fonts(&cc.egui_ctx);
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (raw_tx, rx) = mpsc::channel();
+        let tx = EventTx {
+            tx: raw_tx,
+            ctx: cc.egui_ctx.clone(),
+        };
+        let (props, init_error, init_status) = match Properties::load_from(&settings_file_path()) {
+            Ok(p) => (p, None, String::new()),
+            Err(e) => {
+                // Move the unreadable file aside so later autosaves don't silently
+                // overwrite the user's settings with defaults.
+                let path = settings_file_path();
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = path.with_extension(format!("properties.corrupt-{stamp}"));
+                let note = match std::fs::rename(&path, &backup) {
+                    Ok(()) => format!(
+                        "{e}\n\nПовреждённый файл сохранён как {}. Настройки сброшены.",
+                        backup.display()
+                    ),
+                    Err(_) => e,
+                };
+                (
+                    Properties::default(),
+                    Some(note),
+                    "Ошибка загрузки настроек".to_string(),
+                )
+            }
+        };
+        let palette = palette_from_props(&props);
+        let theme_name = selected_theme(&props);
+
+        let default_mc = {
+            let v = props.get("version", "1.21.11");
+            if find_target(&v).is_some() {
+                v
+            } else {
+                "1.21.11".to_string()
+            }
+        };
+        let install_dir = props.get("directory", &default_root_dir().to_string_lossy());
+        let username = props.get("username", "Player");
+        let system_ram_mb = java::system_ram_mb();
+        // Leave ~2 GB for the OS and the launcher itself.
+        let max_ram_mb = system_ram_mb.saturating_sub(2048).clamp(1024, 65536);
+        let game_width = props.get("gameWidth", "");
+        let game_height = props.get("gameHeight", "");
+        let sync_shared = props.get("syncSharedConfig", "false") == "true";
+        let reduce_motion = props.get("reduceMotion", "false") == "true";
+
+        let logo_tex = image::load_from_memory(LOGO_BYTES).ok().map(|img| {
+            let rgba = img.into_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let cimg = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            cc.egui_ctx
+                .load_texture("collective_logo", cimg, egui::TextureOptions::NEAREST)
+        });
+
+        ResolvedTheme::from_palette(&palette).apply(&cc.egui_ctx);
+
+        let shader_opt = cc.gl.as_ref().and_then(|gl| BackdropShader::new(gl).ok());
+        let shader = Arc::new(Mutex::new(shader_opt));
+
+        let initial_tab = match std::env::var("COLLECTIVE_TEST_TAB").ok().as_deref() {
+            Some("mods") => Tab::Mods,
+            Some("settings") => Tab::Settings,
+            _ => Tab::Install,
+        };
+
+        let mut app = Self {
+            rt,
+            tx,
+            rx,
+            props,
+            palette,
+            theme_name,
+            tab: initial_tab,
+            prep_tasks: 0,
+            launch_stage: None,
+            running_games: 0,
+            dl_progress: None,
+            loader_update: None,
+            client_update: None,
+            client_check_generation: 0,
+            client_check_pending: false,
+            client_can_rollback: false,
+            profile_installed: false,
+            log_path: None,
+            error_log: None,
+            java_setup_error: None,
+            log_text: String::new(),
+            log_last_refresh: Instant::now(),
+            status: init_status,
+            mods_status: "Готово".to_string(),
+            error_queue: init_error.into_iter().collect(),
+            selected_mc: default_mc.clone(),
+            install_dir,
+            profiles: Vec::new(),
+            selected_profile: String::new(),
+            new_profile: None,
+            install_dir_dirty: false,
+            loaded_profile_dir: None,
+            mods_subtab: if std::env::var("COLLECTIVE_TEST_SUBTAB").as_deref() == Ok("installed") {
+                ModsSubTab::Installed
+            } else {
+                ModsSubTab::Catalog
+            },
+            mod_update: None,
+            available_updates: HashMap::new(),
+            mod_kind: ContentKind::Mod,
+            mod_mc: default_mc,
+            mod_query: String::new(),
+            mod_results: Vec::new(),
+            installed_mods: Vec::new(),
+            selected_mod_idx: None,
+            mod_offset: 0,
+            last_mod_query: String::new(),
+            last_mod_mc: String::new(),
+            last_mod_kind: ContentKind::Mod,
+            search_generation: 0,
+            mod_more_enabled: false,
+            icon_cache: HashMap::new(),
+            icon_retry_at: HashMap::new(),
+            installed_mods_generation: 0,
+            icon_inflight: HashSet::new(),
+            username,
+            java_mode_custom: false,
+            java_path: String::new(),
+            ram_mb: 3072,
+            max_ram_mb,
+            system_ram_mb,
+            gc_preset: String::new(),
+            extra_jvm_args: String::new(),
+            game_width,
+            game_height,
+            sync_shared,
+            reduce_motion,
+            custom_chrome,
+            logo_tex,
+            typing_feedback: HashMap::new(),
+            hyprland_requested: false,
+            last_window_height: if initial_tab == Tab::Settings {
+                510.0
+            } else {
+                530.0
+            },
+            shader,
+            shader_time: 0.0,
+            last_frame_at: Instant::now(),
+            shader_mouse: [0.5, 0.25],
+            shader_pulse: 0.0,
+            last_activity_at: Instant::now(),
+            applied_palette: None,
+            tab_anim_start: None,
+            tab_slide_dir: 0.0,
+        };
+        if initial_tab == Tab::Mods {
+            app.mod_results = vec![
+                ModEntry {
+                    id: "AANobbMI".to_string(),
+                    title: "Sodium".to_string(),
+                    description:
+                        "A modern rendering engine for Minecraft that greatly improves performance."
+                            .to_string(),
+                    icon_url: String::new(),
+                    downloads: 120_000_000,
+                },
+                ModEntry {
+                    id: "PtjYWJkn".to_string(),
+                    title: "Sodium Extra".to_string(),
+                    description: "Extra options for Sodium.".to_string(),
+                    icon_url: String::new(),
+                    downloads: 50_000_000,
+                },
+            ];
+        }
+        let tx_upd = app.tx.clone();
+        app.rt.spawn(async move {
+            if let Some((tag, url)) = launcher::check_loader_update().await {
+                tx_upd.send(UiEvent::LoaderUpdate(tag, url));
+            }
+        });
+        app.refresh_profiles();
+        // Leftovers of an interrupted Modrinth install/update (older than 1 h).
+        let cleanup_root = app.install_root();
+        app.rt
+            .spawn_blocking(move || modrinth::cleanup_stale_staging(&cleanup_root));
+        app.check_client_update(false);
+        app
+    }
+
+    /// Queues an error for the modal; repeated identical errors are not stacked.
+    pub(super) fn show_error(&mut self, err: impl Into<String>) {
+        let err = err.into();
+        if self.error_queue.iter().any(|queued| queued == &err) {
+            return;
+        }
+        if self.error_queue.len() >= 8 {
+            self.error_queue.pop_front();
+        }
+        self.error_queue.push_back(err);
+    }
+
+    pub(super) fn dismiss_error(&mut self) {
+        if let Some(err) = self.error_queue.pop_front() {
+            if self
+                .error_log
+                .as_ref()
+                .is_some_and(|(message, _)| message == &err)
+            {
+                self.error_log = None;
+            }
+            if self.java_setup_error.as_deref() == Some(err.as_str()) {
+                self.java_setup_error = None;
+            }
+        }
+    }
+
+    pub(super) fn save_props(&mut self) -> Result<(), String> {
+        self.props.save_to(&settings_file_path())
+    }
+
+    pub(super) fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                UiEvent::Status(s) => {
+                    self.status = s.clone();
+                    if self.tab == Tab::Mods {
+                        self.mods_status = s;
+                    }
+                }
+                UiEvent::Progress(p) => self.dl_progress = p,
+                UiEvent::LoaderUpdate(tag, url) => self.loader_update = Some((tag, url)),
+                UiEvent::LaunchStage(stage) => {
+                    self.launch_stage = Some(stage);
+                    self.dl_progress = None;
+                }
+                UiEvent::GameSpawned => {
+                    self.launch_stage = None;
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    if self.prep_tasks == 0 {
+                        self.dl_progress = None;
+                    }
+                    self.running_games += 1;
+                    self.refresh_launch_state();
+                    if self.prep_tasks == 0 {
+                        self.status = if self.running_games > 1 {
+                            format!("Запущено окон Minecraft: {}", self.running_games)
+                        } else {
+                            "Minecraft запущен".to_string()
+                        };
+                    }
+                }
+                UiEvent::GameSetupFailed(e, path) => {
+                    self.java_setup_error =
+                        matches!(self.launch_stage.take(), Some(LaunchStage::Java))
+                            .then(|| e.clone());
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    if self.prep_tasks == 0 {
+                        self.dl_progress = None;
+                    }
+                    if self.prep_tasks == 0 && self.running_games == 0 {
+                        self.status = "Ошибка запуска".to_string();
+                    }
+                    self.refresh_launch_state();
+                    self.error_log = path.map(|path| (e.clone(), path));
+                    self.show_error(e);
+                }
+                UiEvent::GameExited(res, path) => {
+                    self.running_games = self.running_games.saturating_sub(1);
+                    if let Err(e) = res {
+                        if self.prep_tasks == 0 && self.running_games == 0 {
+                            self.status = "Minecraft завершился с ошибкой".to_string();
+                        }
+                        self.error_log = Some((e.clone(), path));
+                        self.show_error(e);
+                    } else if self.prep_tasks == 0 {
+                        self.status = match self.running_games {
+                            0 => "Minecraft завершён".to_string(),
+                            1 => "Minecraft запущен".to_string(),
+                            count => format!("Запущено окон Minecraft: {count}"),
+                        };
+                    }
+                }
+                UiEvent::ClientUpdateChecked {
+                    mc,
+                    generation,
+                    manual,
+                    result,
+                } => {
+                    if mc == self.selected_mc && generation == self.client_check_generation {
+                        self.client_check_pending = false;
+                        match result {
+                            Ok(update) => {
+                                self.client_update = update;
+                                if manual && self.launch_stage.is_none() {
+                                    self.status = if self.client_update.is_some() {
+                                        "Доступно обновление Collective".into()
+                                    } else {
+                                        "Установлена актуальная версия Collective".into()
+                                    };
+                                }
+                            }
+                            Err(err) if manual => self.show_error(err),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                UiEvent::ClientChanged(mc, result) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    self.dl_progress = None;
+                    match result {
+                        Ok(message) => {
+                            self.status = message;
+                            if self.selected_mc == mc {
+                                self.refresh_launch_state();
+                                self.client_update = None;
+                                self.check_client_update(false);
+                            }
+                        }
+                        Err(err) => {
+                            self.status = "Ошибка обновления Collective".into();
+                            self.show_error(err);
+                        }
+                    }
+                }
+                UiEvent::ModsSearchOk {
+                    generation,
+                    append,
+                    kind,
+                    query,
+                    version,
+                    results,
+                    total_hits,
+                    next_offset,
+                    has_more,
+                } => {
+                    if generation == self.search_generation {
+                        if append {
+                            self.mod_results.extend(results);
+                        } else {
+                            self.mod_results = results;
+                            self.selected_mod_idx = None;
+                        }
+                        self.last_mod_kind = kind;
+                        self.last_mod_query = query;
+                        self.last_mod_mc = version;
+                        // Page by Modrinth's own offsets: client-side filtering can shrink
+                        // a page (even to zero) while more results still exist.
+                        self.mod_offset = next_offset;
+                        self.mod_more_enabled = has_more;
+                        self.mods_status = if self.mod_results.is_empty() && !has_more {
+                            "Ничего не найдено".to_string()
+                        } else if self.mod_results.is_empty() {
+                            "На этой странице нет клиентских модов — нажми «Ещё»".to_string()
+                        } else {
+                            format!("Показано: {} из {}", self.mod_results.len(), total_hits)
+                        };
+                    }
+                }
+                UiEvent::ModsSearchErr { generation, err } => {
+                    if generation == self.search_generation {
+                        if self.last_mod_mc != self.mod_mc || self.last_mod_kind != self.mod_kind {
+                            self.mod_results.clear();
+                            self.selected_mod_idx = None;
+                        }
+                        self.mods_status = format!("Ошибка поиска: {err}");
+                        self.mod_more_enabled = false;
+                    }
+                }
+                UiEvent::ModInstallDone(res) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    self.refresh_installed_mods();
+                    if let Err(e) = res {
+                        self.status = "Ошибка установки".to_string();
+                        self.mods_status = self.status.clone();
+                        self.show_error(e);
+                    }
+                }
+                UiEvent::ModUpdateChecked { root, mc, result } => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    if self.mod_mc != mc
+                        || self.mods_root_dir() != root
+                        || self.mod_kind != ContentKind::Mod
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(Some(update)) => {
+                            self.mods_status = "Доступно обновление".into();
+                            self.mod_update = Some(update);
+                        }
+                        Ok(None) => self.mods_status = "Нет более новой совместимой версии".into(),
+                        Err(err) => {
+                            self.mods_status = "Ошибка проверки обновления".into();
+                            self.show_error(err);
+                        }
+                    }
+                }
+                UiEvent::ModChangeDone(res) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    self.refresh_installed_mods();
+                    match res {
+                        Ok(message) => self.mods_status = message,
+                        Err(err) => self.show_error(err),
+                    }
+                }
+                UiEvent::InstalledModsLoaded {
+                    generation,
+                    mc,
+                    kind,
+                    result,
+                } => {
+                    // Ignore a stale answer if the user already switched version/tab or refreshed meanwhile.
+                    if generation == self.installed_mods_generation
+                        && mc == self.mod_mc
+                        && kind == self.mod_kind
+                    {
+                        match result {
+                            Ok(list) => {
+                                if self.mods_status == "Обновление списка…" {
+                                    self.mods_status = format!("Установлено: {}", list.len());
+                                }
+                                self.installed_mods = list;
+                                self.check_all_mod_updates(generation);
+                            }
+                            Err(e) => self.mods_status = e,
+                        }
+                    }
+                }
+                UiEvent::ModUpdatesFound {
+                    generation,
+                    updates,
+                } => {
+                    if generation == self.installed_mods_generation {
+                        self.available_updates = updates
+                            .into_iter()
+                            .map(|update| (update.item.path.clone(), update))
+                            .collect();
+                        if !self.available_updates.is_empty()
+                            && self.mods_status.starts_with("Установлено:")
+                        {
+                            self.mods_status = format!(
+                                "Установлено: {} · обновлений: {}",
+                                self.installed_mods.len(),
+                                self.available_updates.len()
+                            );
+                        }
+                    }
+                }
+                UiEvent::PickedInstallDir(folder) => {
+                    if self.launch_stage.is_none() {
+                        self.install_dir = folder.to_string_lossy().to_string();
+                        self.install_dir_dirty = false;
+                        self.refresh_profiles();
+                    }
+                }
+                UiEvent::PickedJava(path) => {
+                    self.java_path = path.to_string_lossy().to_string();
+                }
+                UiEvent::IconLoaded { url, image } => {
+                    self.icon_inflight.remove(&url);
+                    if self.icon_cache.len() >= ICON_CACHE_SOFT_LIMIT {
+                        self.evict_unused_icons();
+                    }
+                    match image {
+                        // Cache decoded textures; a network/decode failure is remembered only briefly
+                        // so a flaky connection does not leave the catalog icon-less until restart.
+                        Some(img) => {
+                            let tex = ctx.load_texture(
+                                format!("mod_icon_{url}"),
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.icon_cache.insert(url, Some(tex));
+                        }
+                        None => {
+                            self.icon_retry_at
+                                .insert(url, Instant::now() + ICON_RETRY_AFTER);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn check_client_update(&mut self, manual: bool) {
+        self.client_check_generation = self.client_check_generation.wrapping_add(1);
+        self.client_check_pending = !launcher::client_override_enabled();
+        if !self.client_check_pending {
+            return;
+        }
+        let generation = self.client_check_generation;
+        let mc = self.selected_mc.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = launcher::check_client_update(&mc).await;
+            tx.send(UiEvent::ClientUpdateChecked {
+                mc,
+                generation,
+                manual,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn change_client(&mut self, rollback: bool) {
+        let mc = self.selected_mc.clone();
+        let installed = self.installed_client_path();
+        let tx = self.tx.clone();
+        self.prep_tasks += 1;
+        self.dl_progress = None;
+        self.status = if rollback {
+            "Переключаю версию Collective…"
+        } else {
+            "Обновление Collective…"
+        }
+        .into();
+        self.rt.spawn(async move {
+            let result = if rollback {
+                launcher::rollback_client(&mc)
+                    .await
+                    .map(|()| "Выбрана предыдущая версия Collective".into())
+            } else {
+                let status = tx.clone();
+                let progress = tx.clone();
+                launcher::update_client(
+                    &mc,
+                    &installed,
+                    move |msg| status.send(UiEvent::Status(msg.into())),
+                    move |value| progress.send(UiEvent::Progress(value)),
+                )
+                .await
+                .map(|_| "Collective обновлён".into())
+            };
+            tx.send(UiEvent::ClientChanged(mc, result));
+        });
+    }
+
+    pub(super) fn start_install(&mut self) {
+        let Some(target) = find_target(&self.selected_mc) else {
+            return;
+        };
+        if self.install_dir_dirty {
+            self.install_dir_dirty = false;
+            self.refresh_profiles();
+        }
+        let (win_width, win_height) = match self.validate_settings() {
+            Ok(dims) => dims,
+            Err(e) => {
+                self.show_error(e);
+                return;
+            }
+        };
+        let dir = expand_tilde(self.install_dir.trim());
+        let dir = dir.as_str();
+        if dir.is_empty() {
+            self.show_error("Укажи каталог установки.".to_string());
+            return;
+        }
+
+        let root = dunce::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
+        let root_abs = if root.is_absolute() {
+            root
+        } else {
+            std::env::current_dir().unwrap_or_default().join(root)
+        };
+
+        self.props.set("version", self.selected_mc.clone());
+        self.props
+            .set("directory", root_abs.to_string_lossy().to_string());
+        if self.selected_profile.is_empty() {
+            self.props.set("ramMb", self.ram_mb.to_string());
+        }
+        if let Err(e) = self.save_props() {
+            self.show_error(e);
+            return;
+        }
+
+        let profile_dir = profile_root(&root_abs, target.mc, &self.selected_profile);
+        let game_dir = profile_dir.join(target.mc);
+        let log_path = launcher::new_game_log(&game_dir);
+        let user = self.username.trim().to_string();
+        let custom_mode = self.java_mode_custom;
+        let preferred_java = self.java_path.trim().to_string();
+        let ram_mb = self.ram_mb;
+        let gc_preset = self.gc_preset.clone();
+        let extra_jvm_args = self.extra_jvm_args.trim().to_string();
+        let sync_shared = self.sync_shared;
+        let tx = self.tx.clone();
+
+        self.prep_tasks += 1;
+        self.dl_progress = None;
+        self.launch_stage = Some(LaunchStage::Client);
+        self.status = format!("Подготовка Minecraft {}…", target.mc);
+
+        self.rt.spawn(async move {
+            let tx_client = tx.clone();
+            let tx_client_prog = tx.clone();
+            let client_jar = match launcher::ensure_client_jar_with_progress(
+                target.mc,
+                &game_dir.join("mods").join("collective.jar"),
+                move |msg| {
+                    tx_client.send(UiEvent::Status(msg.to_string()));
+                },
+                move |prog| {
+                    tx_client_prog.send(UiEvent::Progress(prog));
+                },
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tx.send(UiEvent::GameSetupFailed(e, None));
+                    return;
+                }
+            };
+
+            tx.send(UiEvent::LaunchStage(LaunchStage::Java));
+            tx.send(UiEvent::Status(format!("Поиск Java {}…", target.java)));
+            let java_res = if custom_mode {
+                java::custom_async(target.java, &preferred_java).await
+            } else {
+                let tx_java = tx.clone();
+                let tx_java_prog = tx.clone();
+                java::find_or_download_with_progress(
+                    target.java,
+                    &preferred_java,
+                    move |msg| {
+                        tx_java.send(UiEvent::Status(msg.to_string()));
+                    },
+                    move |prog| {
+                        tx_java_prog.send(UiEvent::Progress(prog));
+                    },
+                )
+                .await
+            };
+            let java_bin = match java_res {
+                Ok(p) => p,
+                Err(e) => {
+                    tx.send(UiEvent::GameSetupFailed(e, None));
+                    return;
+                }
+            };
+            tx.send(UiEvent::LaunchStage(LaunchStage::Files));
+            tx.send(UiEvent::Status("Подготовка файлов Minecraft…".into()));
+
+            let tx_log = tx.clone();
+            let tx_started = tx.clone();
+            let tx_prog = tx.clone();
+            let spawned = Arc::new(AtomicBool::new(false));
+            let spawned_cb = spawned.clone();
+            let cfg = launcher::LaunchConfig {
+                target,
+                root: &profile_dir,
+                resources_root: &root_abs,
+                user: &user,
+                java_path: &java_bin,
+                client_jar: &client_jar,
+                ram_mb,
+                gc_preset: &gc_preset,
+                extra_jvm_args: &extra_jvm_args,
+                win_width,
+                win_height,
+                sync_shared,
+                log_path: &log_path,
+            };
+            let res = launcher::run_game_with_progress(
+                cfg,
+                move |msg| {
+                    tx_log.send(UiEvent::Status(msg.to_string()));
+                },
+                move || {
+                    spawned_cb.store(true, Ordering::SeqCst);
+                    tx_started.send(UiEvent::GameSpawned);
+                },
+                move |prog| {
+                    tx_prog.send(UiEvent::Progress(prog));
+                },
+            )
+            .await;
+
+            if spawned.load(Ordering::SeqCst) {
+                tx.send(UiEvent::GameExited(res, log_path));
+            } else {
+                let err = res
+                    .err()
+                    .unwrap_or_else(|| "Не удалось запустить Minecraft".to_string());
+                tx.send(UiEvent::GameSetupFailed(
+                    err,
+                    log_path.is_file().then_some(log_path),
+                ));
+            }
+        });
+    }
+
+    pub(super) fn search_mods(&mut self, append: bool) {
+        let query = self.mod_query.trim().to_string();
+        let version = self.mod_mc.clone();
+        let kind = self.mod_kind;
+        if append
+            && (query != self.last_mod_query
+                || version != self.last_mod_mc
+                || kind != self.last_mod_kind)
+        {
+            self.mod_offset = 0;
+            self.search_mods(false);
+            return;
+        }
+        let offset = if append { self.mod_offset } else { 0 };
+        if !append {
+            self.mod_offset = 0;
+            if version != self.last_mod_mc || kind != self.last_mod_kind {
+                // Results for another content type / version must not stay selectable:
+                // installing them would use the new kind with an old project id.
+                self.mod_results.clear();
+                self.selected_mod_idx = None;
+            }
+        }
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        self.mod_more_enabled = false;
+        self.mods_status = "Поиск на Modrinth…".to_string();
+
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match modrinth::search_content_page(kind, &query, &version, offset).await {
+                Ok(page) => {
+                    tx.send(UiEvent::ModsSearchOk {
+                        generation,
+                        append,
+                        kind,
+                        query,
+                        version,
+                        results: page.entries,
+                        total_hits: page.total_hits,
+                        next_offset: page.next_offset,
+                        has_more: page.has_more,
+                    });
+                }
+                Err(err) => {
+                    tx.send(UiEvent::ModsSearchErr { generation, err });
+                }
+            }
+        });
+    }
+
+    pub(super) fn install_selected_mod(&mut self) {
+        if self.prep_tasks > 0 {
+            return;
+        }
+        let Some(idx) = self.selected_mod_idx else {
+            return;
+        };
+        let Some(entry) = self.mod_results.get(idx).cloned() else {
+            return;
+        };
+        // Install with the filters the results were fetched for, not the current pickers.
+        if self.last_mod_mc != self.mod_mc || self.last_mod_kind != self.mod_kind {
+            return;
+        }
+        let version = self.last_mod_mc.clone();
+        let kind = self.last_mod_kind;
+        let root = self.mods_root_dir();
+
+        self.prep_tasks += 1;
+        self.status = format!("Установка {}…", entry.title);
+        self.mods_status = self.status.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let tx_log = tx.clone();
+            let res = modrinth::install_content(kind, &entry.id, &version, &root, move |msg| {
+                tx_log.send(UiEvent::Status(msg.to_string()));
+            })
+            .await;
+            if res.is_ok() {
+                tx.send(UiEvent::Status(format!("Установлено: {}", entry.title)));
+            }
+            tx.send(UiEvent::ModInstallDone(res));
+        });
+    }
+
+    pub(super) fn check_mod_update(&mut self, item: InstalledMod) {
+        let root = self.mods_root_dir();
+        let mc = self.mod_mc.clone();
+        let tx = self.tx.clone();
+        self.prep_tasks += 1;
+        self.mods_status = format!("Проверка обновления {}…", item.name);
+        self.rt.spawn(async move {
+            let result = modrinth::check_mod_update(root.clone(), mc.clone(), item)
+                .await
+                .map(|result| result.map(Box::new));
+            tx.send(UiEvent::ModUpdateChecked { root, mc, result });
+        });
+    }
+
+    pub(super) fn apply_mod_update(&mut self, update: Box<ModUpdate>) {
+        self.prep_tasks += 1;
+        self.mods_status = format!("Обновление {}…", update.item.name);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let status = tx.clone();
+            let result = modrinth::apply_mod_update(&update, move |message| {
+                status.send(UiEvent::Status(message.into()))
+            })
+            .await
+            .map(|()| format!("Обновлён: {}", update.item.name));
+            tx.send(UiEvent::ModChangeDone(result));
+        });
+    }
+
+    /// Drops cached icons that no visible list references any more. Icons still shown
+    /// are kept, so a long result list never thrashes (clear → refetch → clear).
+    pub(super) fn evict_unused_icons(&mut self) {
+        let mut referenced: HashSet<String> = self
+            .mod_results
+            .iter()
+            .map(|entry| entry.icon_url.clone())
+            .collect();
+        referenced.extend(
+            self.installed_mods
+                .iter()
+                .map(|item| format!("jar:{}", item.path.display())),
+        );
+        self.icon_cache.retain(|key, _| referenced.contains(key));
+        self.icon_retry_at.retain(|key, _| referenced.contains(key));
+    }
+
+    pub(super) fn request_icon(&mut self, url: &str) {
+        if url.is_empty() || self.icon_cache.contains_key(url) || self.icon_inflight.contains(url) {
+            return;
+        }
+        if self
+            .icon_retry_at
+            .get(url)
+            .is_some_and(|t| Instant::now() < *t)
+        {
+            return;
+        }
+        self.icon_retry_at.remove(url);
+        if !(url.starts_with("https://cdn.modrinth.com/")
+            || url.starts_with("https://cdn-raw.modrinth.com/"))
+        {
+            return;
+        }
+        self.icon_inflight.insert(url.to_string());
+        let url_owned = url.to_string();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let img = fetch_mod_icon(&url_owned).await;
+            tx.send(UiEvent::IconLoaded {
+                url: url_owned,
+                image: img,
+            });
+        });
+    }
+
+    pub(super) fn request_local_icon(&mut self, item: &InstalledMod) -> String {
+        let key = format!("jar:{}", item.path.display());
+        if self.icon_cache.contains_key(&key) || self.icon_inflight.contains(&key) {
+            return key;
+        }
+        let Some(ref entry) = item.icon_entry else {
+            self.icon_cache.insert(key.clone(), None);
+            return key;
+        };
+        self.icon_inflight.insert(key.clone());
+        let jar_path = item.path.clone();
+        let entry_name = entry.clone();
+        let key_owned = key.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn_blocking(move || {
+            let img = modrinth::read_mod_icon_bytes(&jar_path, &entry_name)
+                .and_then(|bytes| decode_mod_icon_bytes(&bytes));
+            tx.send(UiEvent::IconLoaded {
+                url: key_owned,
+                image: img,
+            });
+        });
+        key
+    }
+
+    /// Checks the Settings fields that a launch depends on. Shared by Save and Play so a
+    /// bad nickname is reported before Java and the client are downloaded.
+    pub(super) fn validate_settings(&self) -> Result<(Option<u32>, Option<u32>), String> {
+        static USER_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let user_re =
+            USER_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_]{3,16}$").expect("valid regex"));
+        if !user_re.is_match(self.username.trim()) {
+            return Err(
+                "Имя игрока должно содержать от 3 до 16 латинских букв, цифр или символов _."
+                    .to_string(),
+            );
+        }
+        if self.java_mode_custom && self.java_path.trim().is_empty() {
+            return Err("Выбери исполняемый файл Java.".to_string());
+        }
+        launcher::split_cli_args(self.extra_jvm_args.trim())
+            .map_err(|e| format!("Дополнительные аргументы JVM: {e}"))?;
+        let gw = parse_optional_dim(&self.game_width, 320, "Ширина окна")?;
+        let gh = parse_optional_dim(&self.game_height, 240, "Высота окна")?;
+        Ok((gw, gh))
+    }
+
+    pub(super) fn save_settings(&mut self) {
+        let name = self.username.trim().to_string();
+        let java_p = self.java_path.trim().to_string();
+        let (gw, gh) = match self.validate_settings() {
+            Ok(dims) => dims,
+            Err(e) => {
+                self.show_error(e);
+                return;
+            }
+        };
+        self.username = name.clone();
+        self.java_path = java_p.clone();
+        self.props.set("username", name);
+        let profile_settings = self.profile_settings_path();
+        let mut profile_props = match profile_settings
+            .as_ref()
+            .map(|path| Properties::load_from(path))
+            .transpose()
+        {
+            Ok(props) => props,
+            Err(err) => {
+                self.show_error(err);
+                return;
+            }
+        };
+        let jvm_props = profile_props.as_mut().unwrap_or(&mut self.props);
+        jvm_props.set("java", java_p);
+        jvm_props.set(
+            "javaMode",
+            if self.java_mode_custom {
+                "custom"
+            } else {
+                "auto"
+            },
+        );
+        jvm_props.set("ramMb", self.ram_mb.to_string());
+        jvm_props.set("jvmGc", self.gc_preset.clone());
+        jvm_props.set("jvmArgs", self.extra_jvm_args.trim().to_string());
+        if let Some((path, props)) = profile_settings.zip(profile_props) {
+            if let Err(err) = props.save_to(&path) {
+                self.show_error(err);
+                return;
+            }
+        }
+        self.props.remove("clientJar");
+        self.props
+            .set("gameWidth", gw.map(|v| v.to_string()).unwrap_or_default());
+        self.props
+            .set("gameHeight", gh.map(|v| v.to_string()).unwrap_or_default());
+        self.props
+            .set("syncSharedConfig", self.sync_shared.to_string());
+        self.props
+            .set("reduceMotion", self.reduce_motion.to_string());
+
+        match self.save_props() {
+            Ok(()) => {
+                self.status = "Настройки сохранены".to_string();
+                self.switch_tab(Tab::Install);
+            }
+            Err(e) => self.show_error(e),
+        }
+    }
+
+    pub(super) fn install_root(&self) -> PathBuf {
+        let dir = expand_tilde(self.install_dir.trim());
+        if dir.is_empty() {
+            default_root_dir()
+        } else {
+            PathBuf::from(dir)
+        }
+    }
+
+    pub(super) fn mods_root_dir(&self) -> PathBuf {
+        profile_root(
+            &self.install_root(),
+            &self.selected_mc,
+            &self.selected_profile,
+        )
+    }
+
+    pub(super) fn profile_key(&self) -> String {
+        format!("profile.{}", self.selected_mc)
+    }
+
+    pub(super) fn profile_settings_path(&self) -> Option<PathBuf> {
+        (!self.selected_profile.is_empty())
+            .then(|| self.mods_root_dir().join("launcher.properties"))
+    }
+
+    pub(super) fn load_profile_settings(&mut self) {
+        let profile = match self
+            .profile_settings_path()
+            .as_ref()
+            .map(|path| Properties::load_from(path))
+            .transpose()
+        {
+            Ok(profile) => profile,
+            Err(err) => {
+                self.show_error(err);
+                None
+            }
+        };
+        let get = |key, default| {
+            profile
+                .as_ref()
+                .and_then(|props| props.get_opt(key))
+                .map(str::to_string)
+                .unwrap_or_else(|| self.props.get(key, default))
+        };
+        self.java_mode_custom = get("javaMode", "auto") == "custom";
+        self.java_path = get("java", "");
+        self.ram_mb = get("ramMb", "3072")
+            .parse::<u32>()
+            .unwrap_or(3072)
+            .clamp(1024, self.max_ram_mb);
+        self.gc_preset = match get("jvmGc", "Авто").as_str() {
+            "G1GC" => "G1GC".into(),
+            "ZGC" => "ZGC".into(),
+            _ => "Авто".into(),
+        };
+        self.extra_jvm_args = get("jvmArgs", "");
+    }
+
+    pub(super) fn installed_client_path(&self) -> PathBuf {
+        self.mods_root_dir()
+            .join(&self.selected_mc)
+            .join("mods")
+            .join("collective.jar")
+    }
+
+    pub(super) fn refresh_launch_state(&mut self) {
+        self.client_can_rollback = launcher::client_rollback_available(&self.selected_mc);
+        self.profile_installed = self.installed_client_path().is_file();
+    }
+
+    pub(super) fn refresh_profiles(&mut self) {
+        self.profiles = list_profiles(&self.install_root(), &self.selected_mc);
+        let profile = self.props.get(&self.profile_key(), "");
+        self.selected_profile = if self.profiles.contains(&profile) {
+            profile
+        } else {
+            String::new()
+        };
+        // Only reload Java/JVM fields when the effective profile actually changed, so
+        // unsaved edits in Settings survive unrelated refreshes.
+        let profile_dir = self.mods_root_dir();
+        if self.loaded_profile_dir.as_ref() != Some(&profile_dir) {
+            self.load_profile_settings();
+            self.loaded_profile_dir = Some(profile_dir);
+        }
+        self.refresh_launch_state();
+        self.mod_update = None;
+        self.installed_mods.clear();
+        self.installed_mods_generation = self.installed_mods_generation.wrapping_add(1);
+    }
+
+    pub(super) fn select_profile(&mut self, profile: String) {
+        self.props.set(self.profile_key(), profile);
+        self.props.set("directory", self.install_dir.clone());
+        self.props.set("version", self.selected_mc.clone());
+        if let Err(err) = self.save_props() {
+            self.show_error(err);
+        }
+        self.refresh_profiles();
+    }
+
+    pub(super) fn change_minecraft_version(&mut self, mc: String) {
+        self.selected_mc = mc.clone();
+        self.mod_mc = mc.clone();
+        self.props.set("version", mc);
+        let _ = self.save_props();
+        self.refresh_profiles();
+        self.client_update = None;
+        self.check_client_update(false);
+    }
+
+    pub(super) fn create_profile(&mut self, name: String) -> Result<(), String> {
+        let name = name.trim();
+        if name == DEFAULT_PROFILE {
+            return Err("Это имя основного профиля".into());
+        }
+        if !valid_profile_name(name) {
+            return Err(
+                "Имя профиля должно содержать до 24 букв, цифр, пробелов, дефисов или символов _."
+                    .into(),
+            );
+        }
+        crate::config::create_profile(&self.install_root(), &self.selected_mc, name)?;
+        self.select_profile(name.into());
+        Ok(())
+    }
+
+    /// One batched Modrinth request for every installed mod; failures (offline) are silent
+    /// because the per-mod ↻ button still works.
+    pub(super) fn check_all_mod_updates(&mut self, generation: u64) {
+        if self.mod_kind != ContentKind::Mod || self.installed_mods.is_empty() {
+            return;
+        }
+        let items = self.installed_mods.clone();
+        let root = self.mods_root_dir();
+        let mc = self.mod_mc.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(found) = modrinth::check_mod_updates_batch(&items, &mc, &root).await {
+                let updates = found.into_iter().filter_map(|(_, update)| update).collect();
+                tx.send(UiEvent::ModUpdatesFound {
+                    generation,
+                    updates,
+                });
+            }
+        });
+    }
+
+    pub(super) fn refresh_installed_mods(&mut self) {
+        // Opens every jar to read fabric.mod.json: keep that off the UI thread.
+        self.available_updates.clear();
+        let root = self.mods_root_dir();
+        let mc = self.mod_mc.clone();
+        let kind = self.mod_kind;
+        let tx = self.tx.clone();
+        self.installed_mods_generation = self.installed_mods_generation.wrapping_add(1);
+        let generation = self.installed_mods_generation;
+        self.rt.spawn_blocking(move || {
+            let result = modrinth::list_installed_content(&root, &mc, kind);
+            tx.send(UiEvent::InstalledModsLoaded {
+                generation,
+                mc,
+                kind,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn refresh_game_log(&mut self) {
+        let Some(log_path) = self.log_path.as_ref() else {
+            return;
+        };
+        let tail = launcher::read_log_tail(log_path, 120);
+        self.log_text = if tail.is_empty() {
+            format!("Журнал пока пуст: {}", log_path.display())
+        } else {
+            tail
+        };
+        self.log_last_refresh = Instant::now();
+    }
+
+    pub(super) fn switch_tab(&mut self, next: Tab) {
+        if self.tab == next {
+            return;
+        }
+        let ord = |t: Tab| match t {
+            Tab::Install => 0_i32,
+            Tab::Mods => 1_i32,
+            Tab::Settings => 2_i32,
+        };
+        self.tab_slide_dir = if ord(next) > ord(self.tab) { 1.0 } else { -1.0 };
+        self.tab_anim_start = Some(Instant::now());
+        self.tab = next;
+    }
+
+    pub(super) fn typing_text_edit(
+        &mut self,
+        ui: &mut egui::Ui,
+        opts: TextFieldOpts<'_>,
+        value: &mut String,
+        theme: &ResolvedTheme,
+    ) -> egui::Response {
+        let TextFieldOpts {
+            id,
+            hint,
+            enabled,
+            width,
+        } = opts;
+        let edit_id = ui.make_persistent_id(id);
+        let is_focused = enabled && ui.memory(|m| m.has_focus(edit_id));
+        let anim_dur = if self.reduce_motion { 0.0 } else { 0.14 };
+        let focus_t = ui
+            .ctx()
+            .animate_bool_with_time(edit_id.with("focus"), is_focused, anim_dur);
+
+        let (rect, hover_resp) =
+            ui.allocate_exact_size(Vec2::new(width, 38.0), egui::Sense::hover());
+        let hover_t = ui.ctx().animate_bool_with_time(
+            edit_id.with("hover"),
+            enabled && hover_resp.hovered(),
+            anim_dur,
+        );
+
+        let fill = if !enabled {
+            theme.raised_disabled
+        } else {
+            lerp_color(
+                theme.raised,
+                theme.raised_hover,
+                (hover_t * 0.55).max(focus_t * 0.40),
+            )
+        };
+
+        let frame_stroke = Stroke::new(
+            1.0 + focus_t,
+            lerp_color(lerp_color(fill, theme.muted, 0.21), theme.accent, focus_t),
+        );
+
+        let text_col = if enabled { theme.text } else { theme.muted };
+        let hint_col = if enabled {
+            theme.muted
+        } else {
+            Color32::from_rgba_unmultiplied(theme.muted.r(), theme.muted.g(), theme.muted.b(), 140)
+        };
+
+        ui.painter()
+            .rect(rect, Rounding::same(10.0), fill, frame_stroke);
+
+        let inner_rect = rect.shrink2(Vec2::new(10.0, 9.0));
+        let mut child_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if !enabled {
+            child_ui.disable();
+        }
+        child_ui.set_clip_rect(child_ui.clip_rect().intersect(rect.shrink(2.0)));
+        child_ui.style_mut().visuals.selection.bg_fill = theme.selected;
+        child_ui.style_mut().visuals.text_cursor.stroke = Stroke::new(1.5_f32, theme.accent);
+        let animate_typing = enabled && !self.reduce_motion;
+        let before = animate_typing.then(|| value.clone());
+        let active = self.typing_feedback.get(&edit_id).and_then(|feedback| {
+            let elapsed = feedback.started.elapsed();
+            (elapsed < TYPING_FEEDBACK_DURATION).then(|| {
+                (
+                    feedback.bytes.clone(),
+                    1.0 - elapsed.as_secs_f32() / TYPING_FEEDBACK_DURATION.as_secs_f32(),
+                )
+            })
+        });
+        let input_font = FontId::proportional(12.5);
+        let mut layouter = |ui: &egui::Ui, text: &str, _: f32| {
+            let highlight = before.as_ref().and_then(|before| {
+                if text == before {
+                    active.clone()
+                } else {
+                    inserted_text(before, text).map(|range| (range, 1.0))
+                }
+            });
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                text.to_owned(),
+                input_font.clone(),
+                text_col,
+            );
+            let Some((range, remaining)) =
+                highlight.filter(|(range, _)| text.get(range.clone()).is_some())
+            else {
+                return ui.fonts(|fonts| fonts.layout_job(job));
+            };
+
+            // Mark only the inserted glyphs, then animate their painted vertices while
+            // leaving the logical metrics used by the caret and selection intact.
+            let marker = if text_col == Color32::from_rgb(1, 2, 3) {
+                Color32::from_rgb(4, 5, 6)
+            } else {
+                Color32::from_rgb(1, 2, 3)
+            };
+            let normal = egui::text::TextFormat::simple(input_font.clone(), text_col);
+            let inserted = egui::text::TextFormat::simple(input_font.clone(), marker);
+            job.sections.clear();
+            job.text.clear();
+            job.append(&text[..range.start], 0.0, normal.clone());
+            job.append(&text[range.clone()], 0.0, inserted);
+            job.append(&text[range.end..], 0.0, normal);
+
+            let mut galley = ui.fonts(|fonts| fonts.layout_job(job));
+            let easing = remaining.powi(2);
+            let offset = 4.0 * easing;
+            let color =
+                lerp_color(text_col, theme.accent, easing).gamma_multiply(1.0 - 0.27 * easing);
+            let galley_mut = Arc::make_mut(&mut galley);
+            galley_mut.mesh_bounds.max.y += offset;
+            for row in &mut galley_mut.rows {
+                row.visuals.mesh_bounds.max.y += offset;
+                for vertex in &mut row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()]
+                {
+                    if vertex.color == marker {
+                        vertex.pos.y += offset;
+                        vertex.color = color;
+                    }
+                }
+            }
+            galley
+        };
+        let mut edit = egui::TextEdit::singleline(value)
+            .id(edit_id)
+            .font(input_font.clone())
+            .text_color(text_col)
+            .hint_text(RichText::new(hint).color(hint_col).size(12.5))
+            .frame(false)
+            .desired_width(inner_rect.width());
+        if animate_typing {
+            edit = edit.layouter(&mut layouter);
+        }
+        let output = edit.show(&mut child_ui);
+
+        if output.response.changed() {
+            if let Some(bytes) = before
+                .as_ref()
+                .and_then(|before| inserted_text(before, value))
+            {
+                self.typing_feedback.insert(
+                    edit_id,
+                    TypingFeedback {
+                        bytes,
+                        started: Instant::now(),
+                    },
+                );
+                ui.ctx().request_repaint();
+            } else {
+                self.typing_feedback.remove(&edit_id);
+            }
+        } else if animate_typing && output.response.has_focus() && active.is_some() {
+            ui.ctx().request_repaint();
+        } else {
+            self.typing_feedback.remove(&edit_id);
+        }
+        output.response
+    }
+}

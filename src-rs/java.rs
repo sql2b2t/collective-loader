@@ -118,6 +118,40 @@ pub fn custom(required: u32, path: &str) -> Result<PathBuf, String> {
     Ok(selected)
 }
 
+// Intended for ui.rs (replaces the blocking `custom` call inside its async launch task).
+/// Async-friendly [`custom`]: probing `java -version` blocks for up to several seconds, so it
+/// runs on the blocking pool instead of an async worker thread.
+pub async fn custom_async(required: u32, path: &str) -> Result<PathBuf, String> {
+    let path = path.to_string();
+    tokio::task::spawn_blocking(move || custom(required, &path))
+        .await
+        .map_err(|e| format!("Ошибка проверки Java: {e}"))?
+}
+
+/// Reduces an untrusted (server-provided) file name to a single safe path component.
+/// Path separators and other unusual characters are replaced with `_`; empty, dot-only or
+/// otherwise unusable names fall back to `fallback`.
+pub(crate) fn sanitize_file_name(name: &str, fallback: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .take(128)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_' || c == '.') {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn find(required: u32, preferred: &str) -> Result<PathBuf, String> {
     let mut candidates = BTreeSet::<PathBuf>::new();
     let mut add = |p: PathBuf| {
@@ -274,9 +308,11 @@ where
 {
     let os = adoptium_os()?;
     let arch = adoptium_arch()?;
+    // No total timeout: a ~50 MB JDK on a slow link legitimately takes many minutes. A stalled
+    // connection is still detected via `read_timeout`; API calls get a per-request timeout.
     let http = Client::builder()
         .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(300))
+        .read_timeout(Duration::from_secs(60))
         .user_agent("CollectiveRustLauncher/1.0")
         .build()
         .map_err(|e| format!("Ошибка HTTP-клиента для Java: {e}"))?;
@@ -286,7 +322,7 @@ where
         let url = format!(
             "https://api.adoptium.net/v3/assets/feature_releases/{required}/ga?architecture={arch}&heap_size=normal&image_type={image_type}&os={os}&page=0&page_size=1&vendor=eclipse"
         );
-        let resp = match http.get(&url).send().await {
+        let resp = match http.get(&url).timeout(Duration::from_secs(30)).send().await {
             Ok(r) => r,
             Err(_) => continue,
         };
@@ -306,9 +342,9 @@ where
         };
         let link = pkg["link"].as_str().unwrap_or("");
         let checksum = pkg["checksum"].as_str().unwrap_or("");
-        let name = pkg["name"].as_str().unwrap_or("java-archive");
+        let name = sanitize_file_name(pkg["name"].as_str().unwrap_or(""), "java-archive");
         if link.starts_with("https://") && !checksum.is_empty() {
-            chosen = Some((link.to_string(), checksum.to_lowercase(), name.to_string()));
+            chosen = Some((link.to_string(), checksum.to_lowercase(), name));
             break;
         }
     }
@@ -345,32 +381,58 @@ where
     on_progress(None);
 
     report(&format!("Распаковка Java {required}…"));
-    let installed_bin = with_install_lock(&rt_dir, || {
-        cleanup_runtime_leftovers(&rt_dir, Some(&archive_path));
+    // Lock acquisition (may wait for another process), extraction of ~200 MB and the
+    // `java -version` probe are all blocking work: keep them off the async worker threads.
+    let installed_bin = tokio::task::spawn_blocking(move || {
+        install_extracted_java(
+            required,
+            &rt_dir,
+            &final_dir,
+            &archive_path,
+            &extract_dir,
+            &archive_name,
+        )
+    })
+    .await
+    .map_err(|e| format!("Ошибка распаковки Java: {e}"))??;
+
+    Ok(installed_bin)
+}
+
+fn install_extracted_java(
+    required: u32,
+    rt_dir: &Path,
+    final_dir: &Path,
+    archive_path: &Path,
+    extract_dir: &Path,
+    archive_name: &str,
+) -> Result<PathBuf, String> {
+    with_install_lock(rt_dir, || {
+        cleanup_runtime_leftovers(rt_dir, Some(archive_path));
 
         // Re-check under lock in case another process already installed it.
-        if let Some(existing) = find_java_bin_in_dir(&final_dir, required) {
-            let _ = fs::remove_file(&archive_path);
+        if let Some(existing) = find_java_bin_in_dir(final_dir, required) {
+            let _ = fs::remove_file(archive_path);
             return Ok(existing);
         }
 
-        let _ = fs::remove_dir_all(&extract_dir);
-        fs::create_dir_all(&extract_dir)
+        let _ = fs::remove_dir_all(extract_dir);
+        fs::create_dir_all(extract_dir)
             .map_err(|e| format!("Не удалось создать папку распаковки Java: {e}"))?;
 
         let extract_res = if archive_name.ends_with(".zip") {
-            extract_zip(&archive_path, &extract_dir)
+            extract_zip(archive_path, extract_dir)
         } else {
-            extract_tar_gz(&archive_path, &extract_dir)
+            extract_tar_gz(archive_path, extract_dir)
         };
-        let _ = fs::remove_file(&archive_path);
+        let _ = fs::remove_file(archive_path);
         if let Err(e) = extract_res {
-            let _ = fs::remove_dir_all(&extract_dir);
+            let _ = fs::remove_dir_all(extract_dir);
             return Err(e);
         }
 
-        let root_inside = find_extracted_java_root(&extract_dir).ok_or_else(|| {
-            let _ = fs::remove_dir_all(&extract_dir);
+        let root_inside = find_extracted_java_root(extract_dir).ok_or_else(|| {
+            let _ = fs::remove_dir_all(extract_dir);
             format!(
                 "В архиве Java {required} не найден бинарник {}",
                 executable_name()
@@ -378,24 +440,22 @@ where
         })?;
 
         if final_dir.exists() {
-            fs::remove_dir_all(&final_dir).map_err(|e| {
+            fs::remove_dir_all(final_dir).map_err(|e| {
                 format!(
                     "Не удалось заменить повреждённую Java {required} в {} (закрой запущенную игру): {e}",
                     final_dir.display()
                 )
             })?;
         }
-        if let Err(e) = fs::rename(&root_inside, &final_dir) {
-            let _ = fs::remove_dir_all(&extract_dir);
+        if let Err(e) = fs::rename(&root_inside, final_dir) {
+            let _ = fs::remove_dir_all(extract_dir);
             return Err(format!("Не удалось переместить Java {required}: {e}"));
         }
-        let _ = fs::remove_dir_all(&extract_dir);
+        let _ = fs::remove_dir_all(extract_dir);
 
-        find_java_bin_in_dir(&final_dir, required)
+        find_java_bin_in_dir(final_dir, required)
             .ok_or_else(|| format!("Не удалось проверить установленную Java {required}"))
-    })?;
-
-    Ok(installed_bin)
+    })
 }
 
 fn find_java_bin_in_dir(dir: &Path, required: u32) -> Option<PathBuf> {
@@ -666,5 +726,26 @@ fn normalize_abs(path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         env::current_dir().unwrap_or_default().join(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_file_name_keeps_single_safe_component() {
+        assert_eq!(
+            sanitize_file_name("OpenJDK21U-jre_x64_linux_hotspot_21.0.7_6.tar.gz", "x"),
+            "OpenJDK21U-jre_x64_linux_hotspot_21.0.7_6.tar.gz"
+        );
+        assert_eq!(sanitize_file_name("../../etc/passwd", "x"), "passwd");
+        assert_eq!(sanitize_file_name("..\\..\\evil.zip", "x"), "evil.zip");
+        assert_eq!(sanitize_file_name("C:evil.zip", "x"), "C_evil.zip");
+        assert_eq!(sanitize_file_name("..", "fallback"), "fallback");
+        assert_eq!(sanitize_file_name("", "fallback"), "fallback");
+        assert_eq!(sanitize_file_name("dir/", "fallback"), "fallback");
+        assert_eq!(sanitize_file_name(".hidden.zip", "x"), "hidden.zip");
+        assert_eq!(sanitize_file_name("архив.zip", "x"), "_____.zip");
     }
 }
