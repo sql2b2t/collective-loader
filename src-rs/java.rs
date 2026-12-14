@@ -41,7 +41,18 @@ fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Major version of the Java at `path`. Spawning `java -version` costs up to several seconds,
+/// so the answer is cached for an unchanged Java installation (see [`crate::cache`]).
 pub fn java_major(path: &Path) -> Option<u32> {
+    if let Some(major) = crate::cache::java_major_cached(path) {
+        return Some(major);
+    }
+    let major = java_major_uncached(path)?;
+    crate::cache::remember_java_major(path, major);
+    Some(major)
+}
+
+fn java_major_uncached(path: &Path) -> Option<u32> {
     if !path.is_file() {
         return None;
     }
@@ -188,13 +199,21 @@ pub fn find(required: u32, preferred: &str) -> Result<PathBuf, String> {
         home.join(".jdks"),
         home.join(".sdkman/candidates/java"),
         home.join(".local/share/mise/installs/java"),
+        home.join(".asdf/installs/java"),
     ];
 
     if cfg!(target_os = "macos") {
         roots.push(PathBuf::from("/Library/Java/JavaVirtualMachines"));
         roots.push(home.join("Library/Java/JavaVirtualMachines"));
     } else if cfg!(windows) {
-        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        // ProgramW6432 still points at the native 64-bit directory when the launcher
+        // itself is running as a 32-bit process.
+        for var in [
+            "ProgramFiles",
+            "ProgramW6432",
+            "ProgramFiles(x86)",
+            "LOCALAPPDATA",
+        ] {
             if let Ok(base) = env::var(var) {
                 let base = PathBuf::from(base);
                 for sub in [
@@ -202,6 +221,10 @@ pub fn find(required: u32, preferred: &str) -> Result<PathBuf, String> {
                     "Eclipse Adoptium",
                     "Microsoft",
                     "Zulu",
+                    "Azul Systems/Zulu",
+                    "Amazon Corretto",
+                    "BellSoft",
+                    "Semeru",
                     "Programs/Eclipse Adoptium",
                     "Programs/Microsoft",
                     "Programs/Java",
@@ -212,19 +235,13 @@ pub fn find(required: u32, preferred: &str) -> Result<PathBuf, String> {
         }
     } else {
         roots.push(PathBuf::from("/usr/lib/jvm"));
+        roots.push(PathBuf::from("/usr/java"));
+        roots.push(PathBuf::from("/opt/java"));
     }
 
     for dir in roots {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten().take(100) {
-                let p = entry.path();
-                if p.is_dir() {
-                    add(binary_in_home(&p));
-                    if cfg!(target_os = "macos") {
-                        add(binary_in_home(&p.join("Contents/Home")));
-                    }
-                }
-            }
+        for candidate in java_candidates_in_root(&dir) {
+            add(candidate);
         }
     }
 
@@ -251,9 +268,31 @@ pub fn find(required: u32, preferred: &str) -> Result<PathBuf, String> {
     })
 }
 
+/// Search a root itself and its immediate installations. macOS bundles also occur in
+/// user-managed roots such as SDKMAN and .jdks, not only in the system bundle folder.
+fn java_candidates_in_root(root: &Path) -> Vec<PathBuf> {
+    fn add_home(candidates: &mut Vec<PathBuf>, home: &Path) {
+        candidates.push(binary_in_home(home));
+        candidates.push(binary_in_home(&home.join("Contents/Home")));
+    }
+
+    let mut candidates = Vec::new();
+    add_home(&mut candidates, root);
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                add_home(&mut candidates, &path);
+            }
+        }
+    }
+    candidates
+}
+
 pub async fn find_or_download_with_progress<F, P>(
     required: u32,
     preferred: &str,
+    offline: bool,
     mut report: F,
     on_progress: P,
 ) -> Result<PathBuf, String>
@@ -267,8 +306,8 @@ where
     let found = tokio::task::spawn_blocking(move || find(required, &preferred_owned))
         .await
         .map_err(|e| format!("Ошибка поиска Java: {e}"))?;
-    if let Ok(found) = found {
-        return Ok(found);
+    if offline || found.is_ok() {
+        return found;
     }
 
     report(&format!("Скачивание Java {required} (Adoptium)…"));
@@ -280,6 +319,8 @@ fn adoptium_os() -> Result<&'static str, String> {
         Ok("windows")
     } else if cfg!(target_os = "macos") {
         Ok("mac")
+    } else if cfg!(all(target_os = "linux", target_env = "musl")) {
+        Ok("alpine-linux")
     } else if cfg!(target_os = "linux") {
         Ok("linux")
     } else {
@@ -357,7 +398,7 @@ where
     let final_dir = rt_dir.join(format!("java-{required}"));
     let archive_path = rt_dir.join(format!(
         "download-{required}-{}-{}",
-        std::process::id(),
+        crate::launcher::unique_stamp(),
         archive_name
     ));
     let extract_dir = rt_dir.join(format!(".extract-java-{required}-{}", std::process::id()));
@@ -608,7 +649,16 @@ fn cleanup_runtime_leftovers(rt_dir: &Path, keep_archive: Option<&Path>) {
         if keep_archive.is_some_and(|keep| keep == p) {
             continue;
         }
-        if name.starts_with(".extract-java-") || name.starts_with("download-") {
+        // Another process may have finished downloading and be waiting for this lock.
+        if name.starts_with(".extract-java-")
+            || (name.starts_with("download-")
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= Duration::from_secs(86400)))
+        {
             let _ = if p.is_dir() {
                 fs::remove_dir_all(&p)
             } else {
@@ -747,5 +797,44 @@ mod tests {
         assert_eq!(sanitize_file_name("dir/", "fallback"), "fallback");
         assert_eq!(sanitize_file_name(".hidden.zip", "x"), "hidden.zip");
         assert_eq!(sanitize_file_name("архив.zip", "x"), "_____.zip");
+    }
+
+    #[test]
+    fn candidates_include_direct_installations_and_macos_bundles() {
+        let dir = std::env::temp_dir().join(crate::launcher::unique_stamp());
+        let jdk = dir.join("jdk-21");
+        let bundle = dir.join("temurin-21.jdk");
+        fs::create_dir_all(&jdk).unwrap();
+        fs::create_dir_all(&bundle).unwrap();
+        let candidates = java_candidates_in_root(&dir);
+        assert!(candidates.contains(&binary_in_home(&dir)));
+        assert!(candidates.contains(&binary_in_home(&jdk)));
+        assert!(candidates.contains(&binary_in_home(&bundle.join("Contents/Home"))));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn candidates_do_not_truncate_large_installation_directories() {
+        let dir = std::env::temp_dir().join(crate::launcher::unique_stamp());
+        for i in 0..105 {
+            fs::create_dir_all(dir.join(format!("jdk-{i}"))).unwrap();
+        }
+        let candidates = java_candidates_in_root(&dir);
+        assert_eq!(candidates.len(), 2 + 105 * 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_other_fresh_java_downloads() {
+        let dir = std::env::temp_dir().join(crate::launcher::unique_stamp());
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("download-21-111-java.tar.gz");
+        let b = dir.join("download-25-222-java.tar.gz");
+        fs::write(&a, b"first").unwrap();
+        fs::write(&b, b"second").unwrap();
+        cleanup_runtime_leftovers(&dir, Some(&a));
+        let kept = b.exists();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(kept, "second download deleted");
     }
 }

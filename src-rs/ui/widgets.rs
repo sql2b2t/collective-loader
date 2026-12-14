@@ -216,7 +216,7 @@ pub(super) fn md_color_picker(
     changed
 }
 
-pub(super) async fn fetch_mod_icon(url: &str) -> Option<ColorImage> {
+pub(super) async fn fetch_mod_icon(url: &str, preview: bool) -> Option<ColorImage> {
     const MAX_ICON_BYTES: usize = 3 * 1024 * 1024;
     // One shared client: reuses TLS connections across the ~40 icons of a result page.
     static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
@@ -247,10 +247,16 @@ pub(super) async fn fetch_mod_icon(url: &str) -> Option<ColorImage> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    decode_mod_icon_bytes(&bytes)
+    tokio::task::spawn_blocking(move || decode_image(&bytes, if preview { 640 } else { 96 }))
+        .await
+        .ok()
+        .flatten()
 }
 
 pub(super) fn decode_mod_icon_bytes(bytes: &[u8]) -> Option<ColorImage> {
+    decode_image(bytes, 96)
+}
+fn decode_image(bytes: &[u8], size: u32) -> Option<ColorImage> {
     use image::{ImageDecoder, ImageReader, Limits};
     use std::io::Cursor;
 
@@ -270,7 +276,7 @@ pub(super) fn decode_mod_icon_bytes(bytes: &[u8]) -> Option<ColorImage> {
     }
 
     let img = image::DynamicImage::from_decoder(decoder).ok()?;
-    let thumb = img.resize(96, 96, image::imageops::FilterType::Triangle);
+    let thumb = img.resize(size, size, image::imageops::FilterType::Triangle);
     let rgba = thumb.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))

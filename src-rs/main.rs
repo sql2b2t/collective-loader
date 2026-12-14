@@ -1,10 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cache;
 mod config;
+mod diagnostics;
 mod java;
+#[cfg(test)]
+mod launch_smoke;
 mod launcher;
+mod library;
 mod lock;
+mod mod_rollback;
 mod modrinth;
+mod preparation;
+mod profiles;
+mod recovery;
 mod shader;
 mod theme;
 mod ui;
@@ -102,7 +111,9 @@ fn main() {
             }
         }
         _ => {
-            if let Err(e) = ui::run_gui() {
+            let safe_mode = args.iter().skip(1).any(|s| s == "--safe-mode");
+            let smoke = args.iter().skip(1).any(|s| s == "--gui-smoke-test");
+            if let Err(e) = ui::run_gui(safe_mode, smoke) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }

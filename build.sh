@@ -2,8 +2,8 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 
-cargo test --offline
-cargo build --release --offline
+cargo test --locked --offline
+cargo build --release --locked --offline
 ./target/release/collective-launcher --self-test
 cp -f target/release/collective-launcher collective-launcher.new
 chmod +x collective-launcher.new

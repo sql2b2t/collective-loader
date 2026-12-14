@@ -37,7 +37,7 @@ impl CollectiveApp {
         ui.horizontal(|ui| {
             // While a launch is being prepared the status/Play label describe that
             // selection; switching version or profile mid-way would be misleading.
-            if self.launch_stage.is_some() {
+            if self.prep_tasks > 0 {
                 ui.disable();
             }
             let versions: Vec<&str> = TARGETS.iter().map(|t| t.mc).collect();
@@ -78,19 +78,44 @@ impl CollectiveApp {
                 };
                 self.select_profile(profile);
             }
-            if tonal_button(
-                ui,
-                "+ Новый",
-                true,
-                Vec2::new(side_width, field_height),
-                self.reduce_motion,
-                theme,
-            )
-            .on_hover_text("Создать профиль")
-            .clicked()
-            {
-                self.new_profile = Some(String::new());
-            }
+            ui.menu_button("Профиль", |ui| {
+                ui.add_enabled_ui(self.prep_tasks == 0, |ui| {
+                    if ui.button("Новый профиль").clicked() {
+                        self.new_profile = Some(String::new());
+                        ui.close_menu();
+                    }
+                    for (label, action) in [
+                        ("Клонировать профиль", ProfileTransfer::Clone),
+                        ("Экспортировать профиль", ProfileTransfer::Export),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.profile_transfer = Some(ProfileTransferDialog {
+                                action,
+                                name: String::new(),
+                                include_worlds: false,
+                            });
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.button("Импортировать профиль").clicked() {
+                        self.pick_profile_archive();
+                        ui.close_menu();
+                    }
+                    if ui.button("Проверить и восстановить").clicked() {
+                        self.start_install(true);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("Запустить без пользовательских модов")
+                        .on_hover_text("Отдельный каталог без миров и настроек профиля")
+                        .clicked()
+                    {
+                        self.start_game(false, true);
+                        ui.close_menu();
+                    }
+                    ui.checkbox(&mut self.offline_launch, "Офлайн-запуск");
+                });
+            });
         });
 
         ui.add_space(4.0);
@@ -108,7 +133,7 @@ impl CollectiveApp {
                 TextFieldOpts {
                     id: "install_dir",
                     hint: "Путь",
-                    enabled: self.launch_stage.is_none(),
+                    enabled: self.prep_tasks == 0,
                     width: main_width,
                 },
                 &mut dir_val,
@@ -122,7 +147,7 @@ impl CollectiveApp {
             if tonal_button(
                 ui,
                 "Обзор",
-                self.launch_stage.is_none(),
+                self.prep_tasks == 0,
                 Vec2::new(side_width, field_height),
                 self.reduce_motion,
                 theme,
@@ -146,9 +171,8 @@ impl CollectiveApp {
         if self.install_dir != previous_install_dir {
             self.install_dir_dirty = true;
         }
-        if commit_install_dir && self.install_dir_dirty {
-            self.install_dir_dirty = false;
-            self.refresh_profiles();
+        if commit_install_dir {
+            self.commit_directory();
         }
 
         let show_client_actions = !launcher::client_override_enabled();
@@ -221,6 +245,8 @@ impl CollectiveApp {
         let directory_selected = !self.install_dir.trim().is_empty();
         let launch_label = if let Some(stage) = self.launch_stage {
             stage.label()
+        } else if self.offline_launch {
+            "Играть офлайн"
         } else if self.profile_installed {
             "Играть"
         } else if main_width < 175.0 {
@@ -243,7 +269,23 @@ impl CollectiveApp {
                 launch.on_hover_text("Укажите папку установки.")
             };
             if launch.clicked() {
-                self.start_install();
+                self.start_install(false);
+            }
+            if let Some(preparation) = &self.preparation {
+                if tonal_button(
+                    ui,
+                    "Отмена",
+                    preparation.cancellable(),
+                    Vec2::new(side_width, launch_height),
+                    self.reduce_motion,
+                    theme,
+                )
+                .clicked()
+                    && preparation.cancel()
+                {
+                    self.status = "Отменяем подготовку…".into();
+                }
+                return;
             }
             if tonal_button(
                 ui,

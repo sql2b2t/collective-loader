@@ -188,7 +188,7 @@ impl CollectiveApp {
                             self.props.set("theme.text", to_hex(self.palette.text));
                         }
                         self.props.set("theme", self.theme_name.clone());
-                        let _ = self.save_props();
+                        self.autosave();
                         self.palette = palette_from_props(&self.props);
                     }
                 });
@@ -222,7 +222,7 @@ impl CollectiveApp {
                         });
                     }
                     if changed_color {
-                        let _ = self.save_props();
+                        self.autosave();
                     }
                 }
 
@@ -307,7 +307,7 @@ impl CollectiveApp {
                 {
                     self.props
                         .set("syncSharedConfig", self.sync_shared.to_string());
-                    let _ = self.save_props();
+                    self.autosave();
                 }
 
                 if ui
@@ -321,7 +321,7 @@ impl CollectiveApp {
                 {
                     self.props
                         .set("reduceMotion", self.reduce_motion.to_string());
-                    let _ = self.save_props();
+                    self.autosave();
                 }
             });
 

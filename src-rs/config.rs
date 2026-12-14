@@ -123,6 +123,10 @@ pub fn profile_root(root: &Path, mc: &str, name: &str) -> PathBuf {
 
 /// Creates a new named profile directory and records its display name.
 pub fn create_profile(root: &Path, mc: &str, name: &str) -> Result<PathBuf, String> {
+    crate::lock::with_install_lock(root, || create_profile_locked(root, mc, name))
+}
+
+fn create_profile_locked(root: &Path, mc: &str, name: &str) -> Result<PathBuf, String> {
     if !valid_profile_name(name) {
         return Err("Недопустимое имя профиля".into());
     }

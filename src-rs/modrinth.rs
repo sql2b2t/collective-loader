@@ -1,5 +1,5 @@
 use crate::config::{find_target, managed_file_allows_id, managed_files, managed_ids};
-use crate::launcher::{fabric_mod_id, fetch_file, pack_sync_state};
+use crate::launcher::{fabric_mod_id, fetch_file, managed_mod_conflicts, pack_sync_state};
 use crate::lock::{with_install_lock, with_install_lock_async, RunningGameGuard};
 use regex::Regex;
 use reqwest::Client;
@@ -48,8 +48,10 @@ impl ContentKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ModEntry {
+    pub author: String,
+    pub gallery: Vec<String>,
     pub id: String,
     pub title: String,
     pub description: String,
@@ -59,6 +61,7 @@ pub struct ModEntry {
 
 #[derive(Clone, Debug)]
 pub struct InstalledMod {
+    pub bytes: u64,
     pub filename: String,
     pub path: PathBuf,
     pub name: String,
@@ -70,6 +73,7 @@ pub struct InstalledMod {
 
 #[derive(Clone, Debug)]
 pub struct PlannedFile {
+    required_version: Option<String>,
     pub name: String,
     pub url: String,
     pub sha512: String,
@@ -143,15 +147,26 @@ async fn get_json(http: &Client, path: &str) -> Result<Value, String> {
 }
 
 pub fn search_facets(kind: ContentKind, mc: &str) -> String {
-    match kind {
-        ContentKind::Mod => {
-            format!("[[\"project_type:mod\"],[\"categories:fabric\"],[\"versions:{mc}\"]]")
-        }
-        ContentKind::Shader => format!("[[\"project_type:shader\"],[\"versions:{mc}\"]]"),
-        ContentKind::ResourcePack => {
-            format!("[[\"project_type:resourcepack\"],[\"versions:{mc}\"]]")
+    filtered_facets(kind, mc, 0)
+}
+
+fn filtered_facets(kind: ContentKind, mc: &str, category: usize) -> String {
+    let project_type = match kind {
+        ContentKind::Mod => "mod",
+        ContentKind::Shader => "shader",
+        ContentKind::ResourcePack => "resourcepack",
+    };
+    let mut groups = vec![[format!("project_type:{project_type}")]];
+    if kind == ContentKind::Mod {
+        groups.push(["categories:fabric".into()]);
+    }
+    groups.push([format!("versions:{mc}")]);
+    if kind == ContentKind::Mod && category != 0 {
+        if let Some((_, slug)) = CATEGORIES.get(category) {
+            groups.push([format!("categories:{slug}")]);
         }
     }
+    serde_json::json!(groups).to_string()
 }
 
 pub async fn search(query: &str, mc: &str, offset: usize) -> Result<Vec<ModEntry>, String> {
@@ -179,7 +194,59 @@ pub async fn search_content(
     mc: &str,
     offset: usize,
 ) -> Result<Vec<ModEntry>, String> {
-    Ok(search_content_page(kind, query, mc, offset).await?.entries)
+    Ok(
+        search_content_page(kind, query, mc, offset, SearchFilter::default())
+            .await?
+            .entries,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchFilter {
+    pub sort: usize,
+    pub category: usize,
+}
+
+pub const SORTS: [(&str, &str); 5] = [
+    ("По запросу", "relevance"),
+    ("Загрузки", "downloads"),
+    ("Недавно обновлены", "updated"),
+    ("Новинки", "newest"),
+    ("Подписчики", "follows"),
+];
+pub const CATEGORIES: [(&str, &str); 12] = [
+    ("Все категории", ""),
+    ("Оптимизация", "optimization"),
+    ("Библиотеки", "library"),
+    ("Графика", "decoration"),
+    ("Инструменты", "utility"),
+    ("Приключения", "adventure"),
+    ("Магия", "magic"),
+    ("Мир", "worldgen"),
+    ("Технологии", "technology"),
+    ("Мобы", "mobs"),
+    ("Еда", "food"),
+    ("Хранение", "storage"),
+];
+
+fn search_path(
+    kind: ContentKind,
+    query: &str,
+    mc: &str,
+    offset: usize,
+    filter: SearchFilter,
+) -> String {
+    let facets = if filter.category == 0 {
+        search_facets(kind, mc)
+    } else {
+        filtered_facets(kind, mc, filter.category)
+    };
+    format!(
+        "/search?query={}&facets={}&limit={SEARCH_PAGE_LIMIT}&offset={offset}&index={}",
+        urlencoding::encode(query),
+        urlencoding::encode(&facets),
+        SORTS.get(filter.sort).unwrap_or(&SORTS[0]).1
+    )
 }
 
 pub async fn search_content_page(
@@ -187,19 +254,40 @@ pub async fn search_content_page(
     query: &str,
     mc: &str,
     offset: usize,
+    filter: SearchFilter,
 ) -> Result<ContentSearchPage, String> {
     if find_target(mc).is_none() {
         return Err(format!("Неподдерживаемая версия Minecraft: {mc}"));
     }
     let http = modrinth_http()?;
-    let facets = search_facets(kind, mc);
-    let path = format!(
-        "/search?query={}&facets={}&limit={SEARCH_PAGE_LIMIT}&offset={offset}",
-        urlencoding::encode(query),
-        urlencoding::encode(&facets)
-    );
+    let path = search_path(kind, query, mc, offset, filter);
     let obj = get_json(&http, &path).await?;
     parse_search_page(kind, &obj, offset)
+}
+
+fn parse_author(author: &Value) -> String {
+    [author, &author["username"], &author["name"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+        .into()
+}
+
+fn parse_gallery(gallery: &Value) -> Vec<String> {
+    let mut seen = HashSet::new();
+    gallery
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|image| image.as_str().or_else(|| image["url"].as_str()))
+        .map(str::trim)
+        .filter(|url| {
+            url.starts_with("https://") && reqwest::Url::parse(url).is_ok() && seen.insert(*url)
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn parse_search_page(
@@ -210,10 +298,10 @@ fn parse_search_page(
     let hits = obj["hits"]
         .as_array()
         .ok_or("Modrinth: некорректный ответ поиска")?;
-    let next_offset = offset + hits.len();
+    let next_offset = offset.saturating_add(hits.len());
     let total_hits = obj["total_hits"]
         .as_u64()
-        .map(|n| n as usize)
+        .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(next_offset);
     let entries = hits
         .iter()
@@ -221,6 +309,8 @@ fn parse_search_page(
             kind != ContentKind::Mod || item["client_side"].as_str() != Some("unsupported")
         })
         .map(|item| ModEntry {
+            author: parse_author(&item["author"]),
+            gallery: parse_gallery(&item["gallery"]),
             id: item["project_id"].as_str().unwrap_or("").to_string(),
             title: item["title"].as_str().unwrap_or("").to_string(),
             description: item["description"].as_str().unwrap_or("").to_string(),
@@ -236,7 +326,7 @@ fn parse_search_page(
     })
 }
 
-fn sha512_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha512_file(path: &Path) -> Result<String, String> {
     let mut file =
         File::open(path).map_err(|e| format!("Не удалось открыть {}: {e}", path.display()))?;
     let mut hasher = Sha512::new();
@@ -313,6 +403,9 @@ where
 
         if let Some(existing_vid) = resolved_versions.get(&id) {
             if let Some(ref req_vid) = version_id {
+                if let Some((_, file)) = planned.iter_mut().find(|(project, _)| project == &id) {
+                    file.required_version = Some(req_vid.clone());
+                }
                 if existing_vid != req_vid {
                     return Err(format!(
                         "Конфликт версий зависимости {id}: требуются {existing_vid} и {req_vid}"
@@ -418,6 +511,7 @@ where
             }
         } else {
             let pf = PlannedFile {
+                required_version: version_id,
                 name: filename,
                 url,
                 sha512: sha_lower,
@@ -433,6 +527,7 @@ where
 
 pub async fn install_content<F>(
     kind: ContentKind,
+    preferred: Option<&str>,
     project: &str,
     mc: &str,
     root: &Path,
@@ -441,8 +536,11 @@ pub async fn install_content<F>(
 where
     F: FnMut(&str) + Send,
 {
+    if preferred.is_some_and(|id| !id_re().is_match(id)) {
+        return Err("Некорректный ID версии Modrinth".into());
+    }
     if kind == ContentKind::Mod {
-        return install(project, mc, root, report).await;
+        return install_mod(project, mc, root, None, preferred, report).await;
     }
     if find_target(mc).is_none() {
         return Err(format!("Неподдерживаемая версия Minecraft: {mc}"));
@@ -452,21 +550,10 @@ where
     }
 
     let http = modrinth_http()?;
-    let loaders = pack_loaders(kind);
-    let loaders_raw = serde_json::to_string(loaders).unwrap_or_default();
-    let gvs_raw = format!("[\"{mc}\"]");
-    let filtered = get_json(
-        &http,
-        &format!(
-            "/project/{}/version?game_versions={}&loaders={}",
-            urlencoding::encode(project),
-            urlencoding::encode(&gvs_raw),
-            urlencoding::encode(&loaders_raw)
-        ),
-    )
-    .await?;
-    let versions = filtered.as_array().cloned().unwrap_or_default();
-    let chosen = choose_pack_version(kind, &versions, mc).ok_or_else(|| match kind {
+    let mut data = project_versions(&http, kind, project, mc).await?;
+    let versions = data.as_array_mut().ok_or("Нет списка версий")?;
+    filter_versions(versions, kind, project, mc, preferred);
+    let chosen = choose_pack_version(kind, versions, mc).ok_or_else(|| match kind {
         ContentKind::Shader => {
             format!("Нет версии шейдера для Minecraft {mc} (Iris / ванильные шейдеры)")
         }
@@ -558,24 +645,41 @@ fn pack_loaders(kind: ContentKind) -> &'static [&'static str] {
     }
 }
 
-/// Pick the newest release (else newest of any channel) that really targets `mc` and a loader
-/// accepted for `kind`. Never falls back to a version for another game version.
+fn compatible_version(v: &Value, kind: ContentKind, mc: &str) -> bool {
+    v["game_versions"]
+        .as_array()
+        .is_some_and(|games| games.iter().any(|g| g == mc))
+        && v["loaders"].as_array().is_some_and(|loaders| {
+            loaders.iter().any(|l| {
+                l.as_str()
+                    .is_some_and(|slug| pack_loaders(kind).contains(&slug))
+            })
+        })
+}
+
+fn filter_versions(
+    versions: &mut Vec<Value>,
+    kind: ContentKind,
+    project: &str,
+    mc: &str,
+    preferred: Option<&str>,
+) {
+    versions.retain(|v| {
+        v["project_id"] == project
+            && v["id"].as_str().is_some_and(|id| {
+                id_re().is_match(id) && preferred.is_none_or(|wanted| wanted == id)
+            })
+            && compatible_version(v, kind, mc)
+    });
+}
+
+/// Prefer a release among compatible versions, preserving API order.
 fn choose_pack_version<'a>(
     kind: ContentKind,
     versions: &'a [Value],
     mc: &str,
 ) -> Option<&'a Value> {
-    let accepted = pack_loaders(kind);
-    let compatible = |v: &&Value| {
-        let has_mc = v["game_versions"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(mc)));
-        let has_loader = v["loaders"].as_array().is_some_and(|a| {
-            a.iter()
-                .any(|x| x.as_str().is_some_and(|l| accepted.contains(&l)))
-        });
-        has_mc && has_loader
-    };
+    let compatible = |v: &&Value| compatible_version(v, kind, mc);
     versions
         .iter()
         .filter(compatible)
@@ -855,72 +959,202 @@ pub async fn check_mod_updates_batch(
     Ok(out)
 }
 
-pub async fn apply_mod_update<F>(update: &ModUpdate, report: F) -> Result<(), String>
+pub struct PreparedModUpdate {
+    pub update: ModUpdate,
+    pub changelog: String,
+    pub dependencies: Vec<String>,
+    pub warnings: Vec<String>,
+    files: Vec<(String, PlannedFile)>,
+}
+
+pub async fn prepare_mod_update(update: ModUpdate) -> Result<PreparedModUpdate, String> {
+    let mut warnings = Vec::new();
+    let files = plan_mod_files(&update.project, &update.mc, Some(&update), None, |msg| {
+        warnings.push(msg.to_string());
+    })
+    .await?;
+    let required: Vec<_> = files
+        .iter()
+        .filter(|(project, _)| project != &update.project)
+        .collect();
+    let mut dependencies = Vec::new();
+    if !required.is_empty() {
+        let paths = list_mod_files(&update.root.join(&update.mc).join("mods"))?;
+        let hashes = hash_mod_files(&paths).await?;
+        let projects = installed_project_ids(&hashes).await;
+        for (project, file) in required {
+            let candidates = paths
+                .iter()
+                .zip(&hashes)
+                .filter(|(_, digest)| {
+                    **digest == file.sha512
+                        || (file.required_version.is_none()
+                            && projects.get(*digest) == Some(project))
+                })
+                .filter_map(|(path, _)| path.file_name().and_then(|name| name.to_str()));
+            let existing = candidates.min_by_key(|name| is_disabled_mod_file(name));
+            let status = match existing {
+                Some(name) if is_disabled_mod_file(name) => "отключена",
+                Some(_) => "установлена",
+                None => "к загрузке",
+            };
+            dependencies.push(format!("{} · {status}", file.name));
+        }
+    }
+    let changelog = update.version["changelog"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(4000)
+        .collect();
+    Ok(PreparedModUpdate {
+        update,
+        changelog,
+        dependencies,
+        warnings,
+        files,
+    })
+}
+
+pub async fn apply_mod_update<F>(prepared: &PreparedModUpdate, report: F) -> Result<(), String>
 where
     F: FnMut(&str) + Send,
 {
+    let update = &prepared.update;
     install_mod(
         &update.project,
         &update.mc,
         &update.root,
-        Some(update),
+        Some(prepared),
+        None,
         report,
     )
     .await
 }
 
 async fn compatible_mod_versions(http: &Client, project: &str, mc: &str) -> Result<Value, String> {
-    let loaders = urlencoding::encode("[\"fabric\"]");
-    let gvs_raw = format!("[\"{mc}\"]");
-    let gvs = urlencoding::encode(&gvs_raw);
+    let mut data = project_versions(http, ContentKind::Mod, project, mc).await?;
+    filter_versions(
+        data.as_array_mut().ok_or("Нет списка версий")?,
+        ContentKind::Mod,
+        project,
+        mc,
+        None,
+    );
+    Ok(data)
+}
+
+async fn project_versions(
+    http: &Client,
+    kind: ContentKind,
+    project: &str,
+    mc: &str,
+) -> Result<Value, String> {
+    let loaders = serde_json::json!(pack_loaders(kind)).to_string();
+    let game = serde_json::json!([mc]).to_string();
     get_json(
         http,
         &format!(
-            "/project/{}/version?loaders={loaders}&game_versions={gvs}",
-            urlencoding::encode(project)
+            "/project/{}/version?loaders={}&game_versions={}",
+            urlencoding::encode(project),
+            urlencoding::encode(&loaders),
+            urlencoding::encode(&game)
         ),
     )
     .await
+}
+
+pub async fn versions(
+    kind: ContentKind,
+    project: &str,
+    mc: &str,
+) -> Result<Vec<(String, String)>, String> {
+    if !id_re().is_match(project) || find_target(mc).is_none() {
+        return Err("Неверный проект или версия игры".into());
+    }
+    let data = project_versions(&modrinth_http()?, kind, project, mc).await?;
+    parse_versions(data, kind, project, mc)
+}
+
+fn parse_versions(
+    mut data: Value,
+    kind: ContentKind,
+    project: &str,
+    mc: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let versions = data.as_array_mut().ok_or("Нет списка версий")?;
+    filter_versions(versions, kind, project, mc, None);
+    let list = versions
+        .iter()
+        .filter_map(|v| {
+            let id = v["id"].as_str()?;
+            let label = v["version_number"].as_str()?;
+            let channel = v["version_type"].as_str().unwrap_or_default();
+            let size = v["files"]
+                .as_array()
+                .and_then(|files| {
+                    files
+                        .iter()
+                        .find(|f| f["primary"] == true)
+                        .or(files.first())
+                })
+                .and_then(|f| f["size"].as_u64())
+                .unwrap_or_default();
+            Some((
+                id.into(),
+                format!("{label} · {channel} · {}", file_size(size)),
+            ))
+        })
+        .collect::<Vec<_>>();
+    if list.is_empty() {
+        return Err("Совместимых версий нет".into());
+    }
+    Ok(list)
+}
+
+pub fn file_size(bytes: u64) -> String {
+    if bytes >= 1048576 {
+        format!("{:.1} МБ", bytes as f64 / 1048576.)
+    } else {
+        format!("{} КБ", bytes.div_ceil(1024))
+    }
 }
 
 pub async fn install<F>(project: &str, mc: &str, root: &Path, report: F) -> Result<(), String>
 where
     F: FnMut(&str) + Send,
 {
-    install_mod(project, mc, root, None, report).await
+    install_mod(project, mc, root, None, None, report).await
 }
 
-async fn install_mod<F>(
+async fn plan_mod_files<F>(
     project: &str,
     mc: &str,
-    root: &Path,
     update: Option<&ModUpdate>,
+    preferred: Option<&str>,
     mut report: F,
-) -> Result<(), String>
+) -> Result<Vec<(String, PlannedFile)>, String>
 where
     F: FnMut(&str) + Send,
 {
-    if find_target(mc).is_none() {
-        return Err(format!("Неподдерживаемая версия Minecraft: {mc}"));
-    }
-    if !id_re().is_match(project) {
-        return Err("Некорректный ID проекта Modrinth".to_string());
-    }
-    if builtin_ids().contains(project) {
-        report("Эта зависимость уже входит в сборку");
-        return Ok(());
-    }
-
     let http = modrinth_http()?;
-    let planned = resolve_dependencies_with_projects(
+    resolve_dependencies_with_projects(
         project,
         mc,
         |id, version_id| {
             let http = http.clone();
+            let version_id =
+                version_id.or_else(|| preferred.filter(|_| id == project).map(str::to_string));
             let selected = update.filter(|update| update.project == id && version_id.is_none());
             async move {
                 if let Some(vid) = version_id {
-                    get_json(&http, &format!("/version/{}", urlencoding::encode(&vid))).await
+                    let v =
+                        get_json(&http, &format!("/version/{}", urlencoding::encode(&vid))).await?;
+                    if v["id"] != vid {
+                        return Err("Modrinth вернул другую версию".into());
+                    }
+                    Ok(v)
                 } else if let Some(update) = selected {
                     Ok(update.version.clone())
                 } else {
@@ -938,10 +1172,39 @@ where
                 }
             }
         },
-        |msg| report(msg),
+        &mut report,
     )
-    .await?;
+    .await
+}
 
+async fn install_mod<F>(
+    project: &str,
+    mc: &str,
+    root: &Path,
+    prepared: Option<&PreparedModUpdate>,
+    preferred: Option<&str>,
+    mut report: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) + Send,
+{
+    if find_target(mc).is_none() {
+        return Err(format!("Неподдерживаемая версия Minecraft: {mc}"));
+    }
+    if !id_re().is_match(project) {
+        return Err("Некорректный ID проекта Modrinth".to_string());
+    }
+    if builtin_ids().contains(project) {
+        report("Эта зависимость уже входит в сборку");
+        return Ok(());
+    }
+
+    let planned = if let Some(prepared) = prepared {
+        prepared.files.clone()
+    } else {
+        plan_mod_files(project, mc, None, preferred, &mut report).await?
+    };
+    let update = prepared.map(|prepared| &prepared.update);
     let mods_dir = root.join(mc).join("mods");
     let http_dl = modrinth_download_http()?;
 
@@ -966,7 +1229,6 @@ where
 
         let managed = managed_files();
         let reserved = managed_ids();
-        // Enabled *and* disabled (.jar.disabled) copies count as installed.
         let mut existing = list_mod_files(&mods_dir)?;
         if let Some((path, _)) = replacement {
             existing.retain(|entry| entry != path);
@@ -974,13 +1236,12 @@ where
         let mut existing_by_name: HashMap<String, PathBuf> = HashMap::new();
 
         // Hash every installed jar (can be hundreds of MB) on the blocking pool, not on a tokio worker.
-        let existing_for_hash = existing.clone();
-        let existing_hash_list = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
-            existing_for_hash.iter().map(|path| sha512_file(path)).collect()
-        })
-        .await
-        .map_err(|e| format!("Ошибка задачи хеширования: {e}"))??;
-        let existing_hashes: HashSet<String> = existing_hash_list.iter().cloned().collect();
+        let existing_hash_list = hash_mod_files(&existing).await?;
+        let mut existing_hashes = HashMap::new();
+        for (path, hash) in existing.iter().zip(&existing_hash_list) {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            remember_mod_copy(&mut existing_hashes, hash.as_str(), name);
+        }
 
         for path in &existing {
             let fname = path
@@ -991,7 +1252,7 @@ where
             let lower = fname.to_lowercase();
             if let Some(&managed_id) = managed.get(lower.as_str()) {
                 let mod_id = fabric_mod_id(path).map(|s| s.to_lowercase());
-                if fname != lower || !managed_file_allows_id(&lower, mod_id.as_deref()) {
+                if managed_mod_conflicts(path, &fname, &lower, mod_id.as_deref()) {
                     return Err(format!(
                         "{fname} конфликтует со встроенным модом {managed_id}; перемести файл вручную"
                     ));
@@ -1001,33 +1262,44 @@ where
             existing_by_name.insert(mod_base_name(&fname), path.clone());
         }
 
-        // Dependencies whose Modrinth project is already installed (any version, enabled or
-        // disabled) are kept as-is instead of downloading the newest copy next to them.
-        let installed_projects = if planned.len() > 1 && !existing_hash_list.is_empty() {
+        let projects_by_hash = if planned.len() > 1 && !existing_hash_list.is_empty() {
             installed_project_ids(&existing_hash_list).await
         } else {
-            HashSet::new()
+            HashMap::new()
         };
-        let mut planned_now: Vec<(&str, &PlannedFile)> = Vec::new();
-        for (file_project, pf) in &planned {
-            if dependency_installed_by_project(file_project, project, &installed_projects) {
-                report(&format!(
-                    "Зависимость {} уже установлена; оставлена текущая версия",
-                    pf.title
-                ));
-                continue;
+        let mut installed_projects = HashMap::new();
+        for (hash, project_id) in &projects_by_hash {
+            if let Some(&name) = existing_hashes.get(hash.as_str()) {
+                remember_mod_copy(&mut installed_projects, project_id.as_str(), name);
             }
-            planned_now.push((file_project.as_str(), pf));
         }
 
-        let pending: Vec<(&str, &PlannedFile)> = planned_now
-            .into_iter()
-            .filter(|(_, pf)| !existing_hashes.contains(&pf.sha512))
-            .collect();
-
         if let Some((_, wanted_hash)) = replacement {
-            if existing_hashes.contains(wanted_hash) {
+            if existing_hashes.contains_key(wanted_hash) {
                 return Err("Новая версия мода уже установлена в другом файле".into());
+            }
+        }
+
+        let mut pending = Vec::new();
+        for (file_project, pf) in &planned {
+            let exact = existing_hashes.get(pf.sha512.as_str()).copied();
+            if file_project == project {
+                if let Some(name) = exact.filter(|name| is_disabled_mod_file(name)) {
+                    return Err(format!("Мод уже скачан, но отключён ({name}). Включи его во вкладке «Установленные»."));
+                }
+                if exact.is_none() {
+                    pending.push((file_project.as_str(), pf));
+                }
+                continue;
+            }
+            let installed = installed_projects.get(file_project.as_str()).copied();
+            if let Some(name) = matching_dependency(pf, exact, installed)? {
+                report(&format!(
+                    "Зависимость {} уже установлена в файле {name}",
+                    pf.title
+                ));
+            } else {
+                pending.push((file_project.as_str(), pf));
             }
         }
 
@@ -1074,19 +1346,15 @@ where
         // Re-verify filenames and Fabric mod IDs right before commit.
         let existing_now = list_mod_files(&mods_dir)?;
         let mut current_names: HashSet<String> = HashSet::new();
-        let mut known_ids: HashMap<String, String> = HashMap::new();
+        let mut known_ids = HashMap::new();
         for p in &existing_now {
             if replacement.is_some_and(|(path, _)| p == path) {
                 continue;
             }
-            let name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            current_names.insert(mod_base_name(&name));
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            current_names.insert(mod_base_name(name));
             if let Some(id) = fabric_mod_id(p) {
-                known_ids.insert(id.to_lowercase(), name);
+                remember_mod_copy(&mut known_ids, id.to_lowercase(), name);
             }
         }
 
@@ -1110,20 +1378,18 @@ where
                 if reserved.contains(id_lower.as_str()) {
                     return Err(format!("Мод ID {id_lower} зарезервирован сборкой"));
                 }
-                if let Some(old_name) =
-                    existing_dependency_copy(file_project, project, &id_lower, &known_ids)
-                {
-                    report(&format!(
-                        "Зависимость {id_lower} уже установлена в файле {old_name}; оставлена текущая версия"
-                    ));
-                    continue;
-                }
-                if let Some(old_name) = known_ids.get(&id_lower) {
+                let old_name = known_ids.get(&id_lower).copied();
+                if *file_project != project {
+                    if let Some(old_name) = matching_dependency(pf, None, old_name)? {
+                        report(&format!("Зависимость {id_lower} уже установлена в файле {old_name}"));
+                        continue;
+                    }
+                } else if let Some(old_name) = old_name {
                     return Err(format!(
                         "Мод {id_lower} уже установлен в файле {old_name}; удали старую версию вручную"
                     ));
                 }
-                known_ids.insert(id_lower, pf.name.clone());
+                known_ids.insert(id_lower, &pf.name);
             }
             to_commit.push(pf);
         }
@@ -1132,6 +1398,29 @@ where
             report("Мод уже установлен");
             return Ok(());
         }
+
+        let backup = if let (Some((old_path, hash)), Some(update)) = (replacement, update) {
+            let old_name = old_path.file_name().and_then(|name| name.to_str())
+                .ok_or("Некорректное имя исходного мода")?;
+            let files = to_commit.iter().map(|file| crate::mod_rollback::ChangedMod {
+                name: if file.sha512 == hash {
+                    let new_name = updated_file_name(&file.name, is_disabled_mod_file(old_name));
+                    if new_name.eq_ignore_ascii_case(old_name) { old_name.to_owned() } else { new_name }
+                } else {
+                    file.name.clone()
+                },
+                hash: file.sha512.clone(),
+            }).collect();
+            let previous = crate::mod_rollback::ChangedMod {
+                name: old_name.to_owned(), hash: update.current_hash.clone(),
+            };
+            let backup_mods = mods_dir.clone();
+            Some(tokio::task::spawn_blocking(move || {
+                crate::mod_rollback::PendingBackup::create(&backup_mods, previous, files)
+            }).await.map_err(|e| format!("Ошибка создания точки отката: {e}"))??)
+        } else {
+            None
+        };
 
         let rollback = |committed: Vec<PathBuf>| {
             for p in committed.into_iter().rev() {
@@ -1196,6 +1485,9 @@ where
             }
         }
 
+        if let Some(backup) = backup {
+            backup.publish(&mods_dir)?;
+        }
         report(&format!("Установлено файлов: {}", to_commit.len()));
         Ok(())
     })
@@ -1221,35 +1513,59 @@ fn mod_base_name(fname: &str) -> String {
     }
 }
 
-/// A *dependency* (not the project being installed/updated) whose Modrinth project already has
-/// an installed file is kept as-is.
-fn dependency_installed_by_project(
-    file_project: &str,
-    target_project: &str,
-    installed_projects: &HashSet<String>,
-) -> bool {
-    file_project != target_project && installed_projects.contains(file_project)
+fn remember_mod_copy<'a, K: Eq + std::hash::Hash>(
+    copies: &mut HashMap<K, &'a str>,
+    key: K,
+    name: &'a str,
+) {
+    let existing = copies.entry(key).or_insert(name);
+    if is_disabled_mod_file(existing) && !is_disabled_mod_file(name) {
+        *existing = name;
+    }
 }
 
-/// If a *dependency* (not the target project) has a Fabric mod ID that is already installed,
-/// returns the existing file to keep instead of failing on the duplicate-ID check.
-fn existing_dependency_copy<'a>(
-    file_project: &str,
-    target_project: &str,
-    mod_id_lower: &str,
-    known_ids: &'a HashMap<String, String>,
-) -> Option<&'a str> {
-    if file_project == target_project {
-        return None;
+fn is_disabled_mod_file(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".disabled")
+}
+
+fn matching_dependency<'a>(
+    file: &PlannedFile,
+    exact: Option<&'a str>,
+    same_project: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    if let Some(version) = &file.required_version {
+        if exact.is_none() {
+            if let Some(name) = same_project {
+                return Err(format!("Для {} нужна версия {version} ({}). Установлен другой файл {name}. Проверь версию зависимости.",file.title,file.name));
+            }
+        }
+        return existing_required_dependency(&file.title, [exact]);
     }
-    known_ids.get(mod_id_lower).map(String::as_str)
+    existing_required_dependency(&file.title, [exact, same_project])
+}
+
+fn existing_required_dependency<'a>(
+    dependency: &str,
+    candidates: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<Option<&'a str>, String> {
+    let copy = candidates
+        .into_iter()
+        .flatten()
+        .min_by_key(|name| is_disabled_mod_file(name));
+    match copy {
+        Some(name) if is_disabled_mod_file(name) => Err(format!(
+            "Обязательная зависимость {dependency} отключена ({name}). \
+             Включи её во вкладке «Установленные» и повтори установку."
+        )),
+        name => Ok(name),
+    }
 }
 
 /// Best-effort lookup of Modrinth project IDs for installed files (by SHA-512).
 /// Network errors just mean "unknown"; the mod-ID check after download still applies.
-async fn installed_project_ids(hashes: &[String]) -> HashSet<String> {
+async fn installed_project_ids(hashes: &[String]) -> HashMap<String, String> {
     let Ok(http) = modrinth_http() else {
-        return HashSet::new();
+        return HashMap::new();
     };
     let Ok(map) = post_json(
         &http,
@@ -1258,14 +1574,17 @@ async fn installed_project_ids(hashes: &[String]) -> HashSet<String> {
     )
     .await
     else {
-        return HashSet::new();
+        return HashMap::new();
     };
     map.as_object()
         .map(|obj| {
-            obj.values()
-                .filter_map(|v| v["project_id"].as_str())
-                .filter(|id| id_re().is_match(id))
-                .map(str::to_string)
+            obj.iter()
+                .filter_map(|(hash, v)| {
+                    let id = v["project_id"].as_str()?;
+                    id_re()
+                        .is_match(id)
+                        .then(|| (hash.to_ascii_lowercase(), id.to_string()))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1309,6 +1628,13 @@ fn list_mod_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+async fn hash_mod_files(paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || paths.iter().map(|path| sha512_file(path)).collect())
+        .await
+        .map_err(|e| format!("Ошибка задачи хеширования: {e}"))?
+}
+
 /// Remove leftover `.modrinth-*` staging dirs/files (from a crash or kill mid-install) in every
 /// profile's mods/shaderpacks/resourcepacks folder. Only entries older than an hour are touched
 /// so an install running right now is never raced. Call once at startup.
@@ -1317,44 +1643,49 @@ pub fn cleanup_stale_staging(root: &Path) {
 }
 
 fn cleanup_stale_staging_older_than(root: &Path, max_age: Duration) {
-    let Ok(profiles) = fs::read_dir(root) else {
-        return;
-    };
     let now = std::time::SystemTime::now();
-    for profile in profiles.flatten() {
-        if !profile.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
+    for target in crate::config::TARGETS {
+        let mc = target.mc;
+        for name in std::iter::once(String::new()).chain(crate::config::list_profiles(root, mc)) {
+            let game = crate::config::profile_root(root, mc, &name).join(mc);
+            if !fs::symlink_metadata(&game).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            cleanup_game_staging(&game, now, max_age);
         }
-        for kind in [
-            ContentKind::Mod,
-            ContentKind::Shader,
-            ContentKind::ResourcePack,
-        ] {
-            let Ok(entries) = fs::read_dir(profile.path().join(kind.folder_name())) else {
+    }
+}
+
+fn cleanup_game_staging(game: &Path, now: std::time::SystemTime, max_age: Duration) {
+    for kind in [
+        ContentKind::Mod,
+        ContentKind::Shader,
+        ContentKind::ResourcePack,
+    ] {
+        let Ok(entries) = fs::read_dir(game.join(kind.folder_name())) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with(".modrinth-") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if !name.to_string_lossy().starts_with(".modrinth-") {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let stale = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| now.duration_since(m).ok())
-                    .is_some_and(|age| age >= max_age);
-                if !stale {
-                    continue;
-                }
-                let path = entry.path();
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    let _ = fs::remove_dir_all(&path);
-                } else {
-                    let _ = fs::remove_file(&path);
-                }
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= max_age);
+            if !stale {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
             }
         }
     }
@@ -1496,6 +1827,7 @@ pub fn list_installed_content(
                 meta_name
             };
             mods.push(InstalledMod {
+                bytes: entry.metadata().map_or(0, |m| m.len()),
                 filename: fname.to_string(),
                 path,
                 name: display_name,
@@ -1509,6 +1841,7 @@ pub fn list_installed_content(
             let display_name = strip_ext_ci(base, ext).to_string();
             let icon_entry = pack_has_icon(&path);
             mods.push(InstalledMod {
+                bytes: entry.metadata().map_or(0, |m| m.len()),
                 filename: fname.to_string(),
                 path,
                 name: display_name,
@@ -1529,7 +1862,9 @@ pub fn list_installed_content(
 
 fn strip_ext_ci<'a>(filename: &'a str, ext: &str) -> &'a str {
     if filename.len() >= ext.len()
-        && filename[filename.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        && filename
+            .get(filename.len() - ext.len()..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(ext))
     {
         &filename[..filename.len() - ext.len()]
     } else {
@@ -1677,34 +2012,28 @@ mod tests {
     }
 
     #[test]
-    fn existing_dependency_is_kept_but_target_is_not() {
-        let known = HashMap::from([(
-            "cloth-config".to_string(),
-            "cloth-old.jar.disabled".to_string(),
-        )]);
-        assert_eq!(
-            existing_dependency_copy("DEPxxxxx", "ROOTxxxx", "cloth-config", &known),
-            Some("cloth-old.jar.disabled")
+    fn required_dependency_requires_an_enabled_copy() {
+        let disabled = "cloth-old.jar.DISABLED";
+        let enabled = "cloth-new.jar";
+        assert!(
+            existing_required_dependency("Cloth Config", [Some(disabled)])
+                .unwrap_err()
+                .contains(disabled)
         );
         assert_eq!(
-            existing_dependency_copy("ROOTxxxx", "ROOTxxxx", "cloth-config", &known),
+            existing_required_dependency("Cloth Config", [None]).unwrap(),
             None
         );
         assert_eq!(
-            existing_dependency_copy("DEPxxxxx", "ROOTxxxx", "other", &known),
-            None
+            existing_required_dependency("Cloth Config", [Some(disabled), Some(enabled)]).unwrap(),
+            Some(enabled)
         );
 
-        let projects = HashSet::from(["DEPxxxxx".to_string(), "ROOTxxxx".to_string()]);
-        assert!(dependency_installed_by_project(
-            "DEPxxxxx", "ROOTxxxx", &projects
-        ));
-        assert!(!dependency_installed_by_project(
-            "ROOTxxxx", "ROOTxxxx", &projects
-        ));
-        assert!(!dependency_installed_by_project(
-            "NEWxxxxx", "ROOTxxxx", &projects
-        ));
+        let mut copies = HashMap::new();
+        remember_mod_copy(&mut copies, "cloth-config", disabled);
+        remember_mod_copy(&mut copies, "cloth-config", enabled);
+        remember_mod_copy(&mut copies, "cloth-config", disabled);
+        assert_eq!(copies["cloth-config"], enabled);
     }
 
     #[test]
@@ -1733,6 +2062,112 @@ mod tests {
         assert!(choose_pack_version(ContentKind::ResourcePack, &versions, "1.21.11").is_none());
         let packs = [v("rp", "1.21.11", "minecraft", "release")];
         assert!(choose_pack_version(ContentKind::ResourcePack, &packs, "1.21.11").is_some());
+    }
+
+    #[test]
+    fn search_sort_and_facets() {
+        for (kind, sort, index, expected) in [
+            (
+                ContentKind::Mod,
+                2,
+                "updated",
+                json!([
+                    ["project_type:mod"],
+                    ["categories:fabric"],
+                    ["versions:1.21"],
+                    ["categories:optimization"]
+                ]),
+            ),
+            (
+                ContentKind::Shader,
+                1,
+                "downloads",
+                json!([["project_type:shader"], ["versions:1.21"]]),
+            ),
+            (
+                ContentKind::ResourcePack,
+                usize::MAX,
+                "relevance",
+                json!([["project_type:resourcepack"], ["versions:1.21"]]),
+            ),
+        ] {
+            let path = search_path(kind, "a&b", "1.21", 40, SearchFilter { sort, category: 1 });
+            let url = reqwest::Url::parse(&format!("https://example.org{path}")).unwrap();
+            let params: HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(params["index"], index);
+            assert_eq!(params["query"], "a&b");
+            assert_eq!(params["offset"], "40");
+            assert_eq!(
+                serde_json::from_str::<Value>(&params["facets"]).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            filtered_facets(ContentKind::Mod, "1.21", usize::MAX),
+            search_facets(ContentKind::Mod, "1.21")
+        );
+    }
+
+    #[test]
+    fn search_metadata() {
+        let data = json!({"hits":[{"project_id":"Example1","author":" Alice ","gallery":["https://example.org/a",{"url":"https://example.org/b"},"https://example.org/a",null,"http://example.org/c"]},{"project_id":"Example2","author":{"username":"Bob"}}]});
+        let page = parse_search_page(ContentKind::Mod, &data, 0).unwrap();
+        assert_eq!(page.entries[0].author, "Alice");
+        assert_eq!(
+            page.entries[0].gallery,
+            ["https://example.org/a", "https://example.org/b"]
+        );
+        assert_eq!(page.entries[1].author, "Bob");
+        assert!(page.entries[1].gallery.is_empty());
+    }
+
+    #[test]
+    fn version_choices_require_project_game_loader_and_exact_pin() {
+        for (kind, loader) in [
+            (ContentKind::Mod, "fabric"),
+            (ContentKind::ResourcePack, "minecraft"),
+            (ContentKind::Shader, "iris"),
+        ] {
+            let make = |id: &str, project: &str, game: &str, l: &str| json!({"id":id,"project_id":project,"game_versions":[game],"loaders":[l],"version_type":"release","version_number":"v1","files":[{"size":12},{"primary":true,"size":2048}]});
+            let mut rows = vec![
+                make("Foreign1", "Project2", "1.21", loader),
+                make("OldGame1", "Project1", "1.20", loader),
+                make("WrongLdr", "Project1", "1.21", "forge"),
+                make("Release1", "Project1", "1.21", loader),
+                make("Preview1", "Project1", "1.21", loader),
+            ];
+            rows[4]["version_type"] = json!("beta");
+            let list = parse_versions(json!(rows), kind, "Project1", "1.21").unwrap();
+            assert_eq!(
+                list,
+                vec![
+                    ("Release1".into(), "v1 · release · 2 КБ".into()),
+                    ("Preview1".into(), "v1 · beta · 2 КБ".into())
+                ]
+            );
+            assert!(parse_versions(json!(rows[..3]), kind, "Project1", "1.21").is_err());
+            let mut foreign = rows.clone();
+            filter_versions(&mut foreign, kind, "Project1", "1.21", Some("Foreign1"));
+            assert!(foreign.is_empty());
+            filter_versions(&mut rows, kind, "Project1", "1.21", Some("Preview1"));
+            assert_eq!(
+                choose_pack_version(kind, &rows, "1.21").unwrap()["id"],
+                "Preview1"
+            );
+        }
+    }
+
+    #[test]
+    fn dependency_resolution_rejects_foreign_project_version() {
+        let result = tokio::runtime::Runtime::new().unwrap().block_on(resolve_dependencies_with(
+            "Project1",
+            "1.21",
+            |_, _| async {
+                Ok(json!({"id":"Version1", "project_id":"Project2", "game_versions":["1.21"], "loaders":["fabric"]}))
+            },
+            |_| {},
+        ));
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1793,6 +2228,24 @@ mod tests {
     }
 
     #[test]
+    fn pinned_dependency_requires_exact_enabled_file() {
+        let file = PlannedFile {
+            required_version: Some("v2".into()),
+            name: "lib2.jar".into(),
+            url: String::new(),
+            sha512: String::new(),
+            title: "lib".into(),
+        };
+        assert!(matching_dependency(&file, None, Some("lib1.jar")).is_err());
+        assert!(matching_dependency(&file, Some("lib2.jar.disabled"), Some("lib1.jar")).is_err());
+        assert_eq!(
+            matching_dependency(&file, Some("lib2.jar"), None).unwrap(),
+            Some("lib2.jar")
+        );
+        assert_eq!(matching_dependency(&file, None, None).unwrap(), None);
+    }
+
+    #[test]
     fn cleanup_removes_only_stale_staging() {
         let root = std::env::temp_dir().join(format!(
             "modrinth-cleanup-test-{}-{}",
@@ -1806,13 +2259,19 @@ mod tests {
         let packs = root.join("1.21.11").join("shaderpacks");
         fs::create_dir_all(packs.join(".modrinth-pack-1-1")).unwrap();
 
+        let named = crate::config::create_profile(&root, "1.21.11", "Test")
+            .unwrap()
+            .join("1.21.11/mods/.modrinth-2-0");
+        fs::create_dir_all(&named).unwrap();
         cleanup_stale_staging(&root);
+        assert!(named.exists());
         assert!(
             mods.join(".modrinth-1-0").exists(),
             "fresh staging must survive"
         );
 
         cleanup_stale_staging_older_than(&root, Duration::ZERO);
+        assert!(!named.exists());
         assert!(!mods.join(".modrinth-1-0").exists());
         assert!(!packs.join(".modrinth-pack-1-1").exists());
         assert!(mods.join("keep.jar").exists());

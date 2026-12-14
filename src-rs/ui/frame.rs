@@ -15,10 +15,7 @@ impl eframe::App for CollectiveApp {
                 }
             }
         }
-        // A running Minecraft is awaited from a `spawn_blocking` task. Dropping the runtime the
-        // normal way blocks *forever* until that task (i.e. the game) exits, so the launcher
-        // process would linger invisibly after its window is gone. Shut down in the background
-        // instead: the game keeps running, the launcher exits immediately.
+        // Normal close waits for game exit. Do not block forced shutdown on worker tasks.
         let old_rt = std::mem::replace(
             &mut self.rt,
             Arc::new(
@@ -35,7 +32,14 @@ impl eframe::App for CollectiveApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.hyprland_requested {
+        if let Some(frames) = &mut self.smoke_frames {
+            if *frames == 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            *frames -= 1;
+            ctx.request_repaint();
+        } else if !self.hyprland_requested {
             self.hyprland_requested = true;
             request_hyprland_floating(self.last_window_height as u32);
         }
@@ -84,6 +88,42 @@ impl eframe::App for CollectiveApp {
         }
 
         self.poll_events(ctx);
+        self.library_dialog(ctx);
+        let busy = self.running_games > 0 || self.prep_tasks > 0;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.commit_directory();
+            if busy {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_prompt = true;
+            }
+        }
+        if !busy {
+            self.close_prompt = false;
+        }
+        if self.close_prompt {
+            let message = if self.running_games > 0 {
+                "Пока Minecraft работает, лаунчер защищает профиль от изменений. Закрой игру перед выходом или сверни окно."
+            } else {
+                "Дождись завершения операции или отмени подготовку перед выходом."
+            };
+            egui::Window::new("Закрытие лаунчера")
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .default_width(290.0)
+                .show(ctx, |ui| {
+                    ui.label(message);
+                    ui.horizontal(|ui| {
+                        if ui.button("Свернуть").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            self.close_prompt = false;
+                        }
+                        if ui.button("Остаться").clicked() {
+                            self.close_prompt = false;
+                        }
+                    });
+                });
+        }
         if self.custom_chrome {
             handle_window_resize(ctx);
         }
@@ -185,7 +225,13 @@ impl eframe::App for CollectiveApp {
                                     );
                                     if bresp.clicked() {
                                         if is_close {
-                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                            self.commit_directory();
+                                            if busy {
+                                                self.close_prompt = true;
+                                                ctx.request_repaint();
+                                            } else {
+                                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                            }
                                         } else {
                                             ctx.send_viewport_cmd(
                                                 egui::ViewportCommand::Minimized(true),
@@ -224,7 +270,7 @@ impl eframe::App for CollectiveApp {
                                 ui.label(RichText::new(APP_TITLE).color(theme.text).size(18.0));
                             });
                         });
-                } else {
+                } else if self.tab != Tab::Mods {
                     let badge_size = if compact { 42.0 } else { 50.0 };
                     egui::Frame::none()
                         .inner_margin(egui::Margin::symmetric(
@@ -357,21 +403,16 @@ impl eframe::App for CollectiveApp {
                                 );
                                 let nresp = nresp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if nresp.clicked() && self.tab != tab_id {
-                                    if self.tab == Tab::Install && tab_id == Tab::Mods {
-                                        self.props.set("version", self.selected_mc.clone());
-                                        self.props.set("directory", self.install_dir.clone());
-                                        let _ = self.save_props();
-                                        self.mod_mc = self.selected_mc.clone();
+                                    if self.tab == Tab::Install {
+                                        self.commit_directory();
                                     }
                                     self.switch_tab(tab_id);
                                     if tab_id == Tab::Mods {
                                         if self.mods_subtab == ModsSubTab::Installed {
                                             self.mods_status = "Обновление списка…".into();
                                             self.refresh_installed_mods();
-                                        } else if self.mod_results.is_empty()
-                                            || self.last_mod_mc != self.mod_mc
-                                        {
-                                            self.search_mods(false);
+                                        } else {
+                                            self.refresh_catalog();
                                         }
                                     }
                                 }
@@ -511,7 +552,7 @@ impl eframe::App for CollectiveApp {
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    let _ = open::that(&url);
+                                    self.tx.open_external(url, false);
                                 }
                             }
                         });
@@ -527,28 +568,63 @@ impl eframe::App for CollectiveApp {
 
         if let Some(update) = self.mod_update.take() {
             let mut apply = false;
-            let mut cancel = false;
+            let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
             egui::Window::new("Обновление мода")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(345.0)
                 .show(ctx, |ui| {
-                    ui.label(&update.item.name);
+                    ui.label(&update.update.item.name);
                     ui.label(format!(
                         "{} → {}",
-                        update.current_version, update.available_version
+                        update.update.current_version, update.update.available_version
                     ));
+                    egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
+                        if !update.dependencies.is_empty() {
+                            ui.label("Обязательные зависимости. Отсутствующие загрузятся при обновлении.");
+                            for dependency in &update.dependencies {
+                                ui.label(dependency);
+                            }
+                        }
+                        for warning in &update.warnings {
+                            ui.label(warning);
+                        }
+                        if !update.changelog.is_empty() {
+                            ui.label(RichText::new("Что изменилось").strong());
+                            ui.label(&update.changelog);
+                        }
+                    });
                     ui.horizontal(|ui| {
                         apply = ui
                             .add_enabled(self.prep_tasks == 0, egui::Button::new("Обновить"))
                             .clicked();
-                        cancel = ui.button("Отмена").clicked();
+                        cancel |= ui.button("Отмена").clicked();
                     });
                 });
             if apply {
                 self.apply_mod_update(update);
             } else if !cancel {
                 self.mod_update = Some(update);
+            }
+        }
+
+        if let Some(target) = self.confirm_mod_rollback.take() {
+            let mut rollback = false;
+            let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            egui::Window::new("Откат обновления мода")
+                .collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Вернуть предыдущую версию и убрать зависимости, добавленные при обновлении?");
+                    ui.horizontal(|ui| {
+                        rollback = ui.add_enabled(self.prep_tasks == 0, egui::Button::new("Откатить")).clicked();
+                        cancel |= ui.button("Отмена").clicked();
+                    });
+                });
+            if rollback {
+                self.rollback_mods(target.0, target.1);
+            } else if !cancel {
+                self.confirm_mod_rollback = Some(target);
             }
         }
 
@@ -590,21 +666,78 @@ impl eframe::App for CollectiveApp {
             }
         }
 
+        if let Some(mut dialog) = self.profile_transfer.take() {
+            let title = match dialog.action {
+                ProfileTransfer::Clone => "Клонирование профиля",
+                ProfileTransfer::Export => "Экспорт профиля",
+                ProfileTransfer::Import { .. } => "Импорт профиля",
+            };
+            let mut action = false;
+            let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            egui::Window::new(title)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    if let ProfileTransfer::Import { ref mc, .. } = dialog.action {
+                        ui.label(format!("Minecraft {mc}"));
+                    }
+                    if !matches!(dialog.action, ProfileTransfer::Export) {
+                        ui.label("Имя нового профиля");
+                        ui.text_edit_singleline(&mut dialog.name);
+                    }
+                    if !matches!(dialog.action, ProfileTransfer::Import { .. }) {
+                        ui.checkbox(&mut dialog.include_worlds, "Включить сохранённые миры");
+                    }
+                    if matches!(dialog.action, ProfileTransfer::Export) {
+                        ui.label("Архив включает файлы модов и их настройки.");
+                    }
+                    ui.horizontal(|ui| {
+                        action = ui
+                            .add_enabled(self.prep_tasks == 0, egui::Button::new("Продолжить"))
+                            .clicked();
+                        cancel |= ui.button("Отмена").clicked();
+                    });
+                });
+            if action {
+                self.transfer_profile(dialog);
+            } else if !cancel {
+                self.profile_transfer = Some(dialog);
+            }
+        }
+
         // Error modal with scrollable crash log & copy button
-        if let Some(err) = self.error_queue.front().cloned() {
+        if let Some(err) = self
+            .error_queue
+            .front()
+            .cloned()
+            .filter(|_| self.diagnostic_preview.is_none())
+        {
             let pending = self.error_queue.len();
             let reduce = self.reduce_motion;
             egui::Window::new(APP_TITLE)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([360.0, 220.0])
+                .default_width((ctx.screen_rect().width()-48.).min(350.))
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(155.0)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(&err).color(theme.text).size(12.0));
-                        });
+                    let source=self.reports.get(&err).cloned();
+                    let current=source.as_ref().is_some_and(|s|!s.isolated && s.minecraft==self.selected_mc && dunce::canonicalize(&s.profile_root).ok().zip(dunce::canonicalize(self.mods_root_dir()).ok()).is_some_and(|(a,b)|a==b));
+                    egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-215.).clamp(120.,270.)).show(ui,|ui|{
+                        if let Some(f)=source.as_ref().and_then(|s|s.finding.as_ref()){
+                            ui.label(RichText::new(f.title).font(bold_font(16.)).color(theme.accent));
+                            ui.label(&f.advice);
+                            if current && self.prep_tasks==0 {
+                                use crate::diagnostics::Action;
+                                if f.action==Action::Settings && ui.button("Параметры Java и памяти").clicked(){
+                                    self.dismiss_error();self.switch_tab(Tab::Settings);
+                                }
+                                if f.action==Action::Mods && ui.button("Проверить установленные моды").clicked(){
+                                    self.dismiss_error();self.open_installed();self.inspect_mods();
+                                }
+                            }
+                            ui.collapsing("Технические подробности",|ui|{ui.label(RichText::new(&err).size(12.));});
+                        }else {ui.label(RichText::new(&err).color(theme.text).size(12.));}
+                    });
                     if pending > 1 {
                         ui.label(
                             RichText::new(format!("Ещё ошибок: {}", pending - 1))
@@ -635,19 +768,83 @@ impl eframe::App for CollectiveApp {
                             self.dismiss_error();
                             self.switch_tab(Tab::Settings);
                         }
-                        if let Some((_, path)) = self
-                            .error_log
-                            .clone()
-                            .filter(|(message, _)| message == &err)
-                        {
-                            if ui.button("Открыть журнал").clicked() {
+                        if let Some(source) = source {
+                            if current && self.prep_tasks==0 && ui.button("Без пользовательских модов").on_hover_text("Отдельная папка без миров, паков и настроек профиля. Встроенные моды остаются.").clicked(){
+                                self.dismiss_error();self.start_game(false,true);return;
+                            }
+                            if current && self.prep_tasks==0 && ui.button("Вернуть набор модов").on_hover_text("Сравнить с последним успешным запуском перед применением").clicked(){
+                                self.dismiss_error();self.restore_mods();return;
+                            }
+                            if self.prep_tasks == 0
+                                && current
+                                && ui.button("Восстановить профиль").clicked()
+                            {
                                 self.dismiss_error();
-                                self.log_path = Some(path);
+                                self.start_install(true);
+                                return;
+                            }
+                            if ui.button("Диагностический отчёт").clicked() {
+                                let tx = self.tx.clone();
+                                let error = err.clone();
+                                self.rt.spawn_blocking(move || {
+                                    tx.send(UiEvent::DiagnosticReady(source.format(&error)))
+                                });
+                            } else if source.log.is_file() && ui.button("Открыть журнал").clicked()
+                            {
+                                self.dismiss_error();
+                                self.log_path = Some(source.log);
                                 self.refresh_game_log();
                             }
                         }
                     });
                 });
+        }
+
+        if let Some(mut report) = self.diagnostic_preview.take() {
+            let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            egui::Window::new("Диагностика")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(345.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut report)
+                                    .desired_width(330.0)
+                                    .code_editor(),
+                            );
+                        });
+                    ui.horizontal(|ui| {
+                        if ui.button("Скопировать отчёт").clicked() {
+                            ctx.copy_text(report.clone());
+                            self.status = "Отчёт скопирован".into();
+                        }
+                        close |= ui.button("Закрыть").clicked();
+                    });
+                });
+            if !close {
+                self.diagnostic_preview = Some(report);
+            }
+        }
+        if let Some(summary) = self.repair_result.take() {
+            let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            egui::Window::new("Результат операции")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(345.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            ui.label(&summary);
+                        });
+                    close |= ui.button("Закрыть").clicked();
+                });
+            if !close {
+                self.repair_result = Some(summary);
+            }
         }
 
         if let Some(log_path) = self.log_path.clone() {
@@ -695,7 +892,7 @@ impl eframe::App for CollectiveApp {
                             .clicked()
                         {
                             if let Some(dir) = log_path.parent() {
-                                let _ = open::that(dir);
+                                self.tx.open_external(dir, false);
                             }
                         }
                     });

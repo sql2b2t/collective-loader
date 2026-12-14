@@ -2,9 +2,11 @@ use crate::config::{
     default_root_dir, find_target, list_profiles, profile_root, settings_file_path,
     valid_profile_name, Properties, TARGETS,
 };
+use crate::diagnostics::ReportSource;
 use crate::java;
 use crate::launcher;
-use crate::modrinth::{self, ContentKind, InstalledMod, ModEntry, ModUpdate};
+use crate::modrinth::{self, ContentKind, InstalledMod, ModEntry, ModUpdate, PreparedModUpdate};
+use crate::preparation::{Preparation, CANCELLED};
 use crate::shader::{make_paint_callback, BackdropShader, ShaderUniforms};
 use crate::theme::{
     color_to_vec3, lerp_color, palette_from_props, selected_theme, theme_names, to_hex,
@@ -121,6 +123,7 @@ impl LaunchStage {
 }
 
 enum UiEvent {
+    OpenFailed(String),
     Status(String),
     /// Result of a native folder/file picker run off the UI thread.
     PickedInstallDir(PathBuf),
@@ -129,8 +132,12 @@ enum UiEvent {
     LoaderUpdate(String, String),
     LaunchStage(LaunchStage),
     GameSpawned,
-    GameSetupFailed(String, Option<PathBuf>),
-    GameExited(Result<(), String>, PathBuf),
+    GameSetupFailed(String, ReportSource),
+    RepairFinished(String),
+    ProfileArchiveSelected(Result<(PathBuf, String, String), String>),
+    ProfileTransferFinished(Result<Option<(String, String)>, String>),
+    GameExited(Result<(), String>, ReportSource),
+    DiagnosticReady(String),
     ClientUpdateChecked {
         mc: String,
         generation: u64,
@@ -138,6 +145,7 @@ enum UiEvent {
         result: Result<Option<String>, String>,
     },
     ClientChanged(String, Result<String, String>),
+    Versions(u64, Result<Vec<(String, String)>, String>),
     ModsSearchOk {
         generation: u64,
         append: bool,
@@ -153,11 +161,13 @@ enum UiEvent {
         generation: u64,
         err: String,
     },
-    ModInstallDone(Result<(), String>),
+    RestorePlan(Result<Vec<InstalledMod>, String>),
+    JarsSelected(Vec<PathBuf>),
+    LibraryReport(Result<String, String>),
     ModUpdateChecked {
         root: PathBuf,
         mc: String,
-        result: Result<Option<Box<ModUpdate>>, String>,
+        result: Result<Option<Box<PreparedModUpdate>>, String>,
     },
     ModChangeDone(Result<String, String>),
     ModUpdatesFound {
@@ -176,6 +186,18 @@ enum UiEvent {
     },
 }
 
+enum ProfileTransfer {
+    Clone,
+    Export,
+    Import { path: PathBuf, mc: String },
+}
+
+struct ProfileTransferDialog {
+    action: ProfileTransfer,
+    name: String,
+    include_worlds: bool,
+}
+
 #[derive(Clone)]
 struct EventTx {
     tx: Sender<UiEvent>,
@@ -183,6 +205,36 @@ struct EventTx {
 }
 
 impl EventTx {
+    // xdg-open can wait for the entire lifetime of the file manager.
+    fn open_external(&self, target: impl Into<std::ffi::OsString>, create_dir: bool) {
+        let target = target.into();
+        let tx = self.clone();
+        let result = std::thread::Builder::new()
+            .name("open-external".into())
+            .spawn(move || {
+                if create_dir {
+                    if let Err(e) = std::fs::create_dir_all(&target) {
+                        tx.send(UiEvent::OpenFailed(format!(
+                            "Не удалось создать папку {}. {e}",
+                            target.to_string_lossy()
+                        )));
+                        return;
+                    }
+                }
+                if let Err(e) = open::that_detached(&target) {
+                    tx.send(UiEvent::OpenFailed(format!(
+                        "Не удалось открыть {}. {e}",
+                        target.to_string_lossy()
+                    )));
+                }
+            });
+        if let Err(e) = result {
+            self.send(UiEvent::OpenFailed(format!(
+                "Ошибка запуска внешнего приложения. {e}"
+            )));
+        }
+    }
+
     fn send(&self, ev: UiEvent) {
         let _ = self.tx.send(ev);
         self.ctx.request_repaint();
@@ -205,34 +257,53 @@ fn build_viewport(icon: &Option<egui::IconData>, custom_chrome: bool) -> egui::V
     viewport
 }
 
-pub fn run_gui() -> Result<(), String> {
+pub fn run_gui(safe_mode: bool, smoke: bool) -> Result<(), String> {
     let icon = load_window_icon();
     let options = eframe::NativeOptions {
-        viewport: build_viewport(&icon, true),
+        viewport: build_viewport(&icon, !safe_mode),
         ..Default::default()
     };
-
-    match eframe::run_native(
+    let Err(err) = eframe::run_native(
         "Collective",
         options,
-        Box::new(|cc| Ok(Box::new(CollectiveApp::new(cc, true)))),
-    ) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            // Fallback for environments without compositor / alpha framebuffer support (e.g. bare X11 or VMs).
-            let fallback_options = eframe::NativeOptions {
-                viewport: build_viewport(&icon, false),
-                ..Default::default()
-            };
-            eframe::run_native(
-                "Collective",
-                fallback_options,
-                Box::new(|cc| Ok(Box::new(CollectiveApp::new(cc, false)))),
-            )
-            .map_err(|second_err| {
-                format!("Ошибка запуска окна: {first_err}; резервный запуск: {second_err}")
-            })
+        Box::new(move |cc| Ok(Box::new(CollectiveApp::new(cc, !safe_mode, smoke)))),
+    ) else {
+        return Ok(());
+    };
+
+    // Winit cannot always recreate a failed event loop in the same process.
+    // Retry once per backend with native decorations, then try X11 if present.
+    let exe = std::env::current_exe().map_err(|e| format!("{err}. {e}"))?;
+    let mut retry = std::process::Command::new(exe);
+    retry.args(std::env::args_os().skip(1));
+    if !safe_mode {
+        eprintln!("Не удалось открыть окно: {err}. Пробую упрощённый режим.");
+        retry.arg("--safe-mode");
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            let present = |name| std::env::var_os(name).is_some_and(|s| !s.is_empty());
+            if !present("DISPLAY") || !(present("WAYLAND_DISPLAY") || present("WAYLAND_SOCKET")) {
+                return Err(format!("Ошибка запуска окна: {err}"));
+            }
+            eprintln!("Не удалось открыть окно Wayland: {err}. Пробую X11.");
+            retry
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET");
         }
+        #[cfg(not(target_os = "linux"))]
+        return Err(format!("Ошибка запуска окна: {err}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(format!("Ошибка повторного запуска: {}", retry.exec()))
+    }
+    #[cfg(not(unix))]
+    match retry.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("Ошибка запуска окна: {err} ({status})")),
+        Err(e) => Err(format!("Ошибка повторного запуска: {e}")),
     }
 }
 
@@ -350,7 +421,10 @@ struct CollectiveApp {
     tab: Tab,
     prep_tasks: usize,
     launch_stage: Option<LaunchStage>,
+    preparation: Option<Preparation>,
+    offline_launch: bool,
     running_games: usize,
+    close_prompt: bool,
     dl_progress: Option<f32>,
     loader_update: Option<(String, String)>,
     client_update: Option<String>,
@@ -359,7 +433,9 @@ struct CollectiveApp {
     client_can_rollback: bool,
     profile_installed: bool,
     log_path: Option<PathBuf>,
-    error_log: Option<(String, PathBuf)>,
+    reports: HashMap<String, ReportSource>,
+    diagnostic_preview: Option<String>,
+    repair_result: Option<String>,
     java_setup_error: Option<String>,
     log_text: String,
     log_last_refresh: Instant,
@@ -373,12 +449,18 @@ struct CollectiveApp {
     profiles: Vec<String>,
     selected_profile: String,
     new_profile: Option<String>,
+    profile_transfer: Option<ProfileTransferDialog>,
     install_dir_dirty: bool,
     loaded_profile_dir: Option<PathBuf>,
 
     // Mods tab
+    catalog: catalog::Catalog,
+    probe: Option<crate::recovery::Probe>,
+    probe_log: Option<PathBuf>,
     mods_subtab: ModsSubTab,
-    mod_update: Option<Box<ModUpdate>>,
+    mod_update: Option<Box<PreparedModUpdate>>,
+    rollback_available: bool,
+    confirm_mod_rollback: Option<(PathBuf, String)>,
     /// Updates found by the background batch check, keyed by the installed file path.
     available_updates: HashMap<PathBuf, ModUpdate>,
     mod_kind: ContentKind,
@@ -414,6 +496,7 @@ struct CollectiveApp {
 
     // Visuals, shaders & motion
     custom_chrome: bool,
+    smoke_frames: Option<u8>,
     logo_tex: Option<TextureHandle>,
     typing_feedback: HashMap<Id, TypingFeedback>,
     hyprland_requested: bool,
@@ -430,6 +513,7 @@ struct CollectiveApp {
 }
 
 mod app;
+mod catalog;
 mod frame;
 mod hyprland;
 mod tab_install;
@@ -467,6 +551,21 @@ mod tests {
         assert_eq!(expand_tilde(""), "");
         // `~other` is left untouched (we do not resolve other users' homes).
         assert_eq!(expand_tilde("~root/x"), "~root/x");
+    }
+
+    #[test]
+    fn folder_creation_failure_reaches_ui() {
+        let (tx, rx) = mpsc::channel();
+        let events = EventTx {
+            tx,
+            ctx: egui::Context::default(),
+        };
+        let invalid = std::env::current_exe().unwrap().join("mods");
+        events.open_external(invalid, true);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(UiEvent::OpenFailed(message)) if message.contains("создать папку")
+        ));
     }
 
     #[test]

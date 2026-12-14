@@ -3,7 +3,7 @@
 use super::*;
 
 impl CollectiveApp {
-    pub(super) fn new(cc: &eframe::CreationContext<'_>, custom_chrome: bool) -> Self {
+    pub(super) fn new(cc: &eframe::CreationContext<'_>, custom_chrome: bool, smoke: bool) -> Self {
         install_ui_fonts(&cc.egui_ctx);
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -17,7 +17,11 @@ impl CollectiveApp {
             tx: raw_tx,
             ctx: cc.egui_ctx.clone(),
         };
-        let (props, init_error, init_status) = match Properties::load_from(&settings_file_path()) {
+        let (props, init_error, init_status) = match if smoke {
+            Ok(Properties::default())
+        } else {
+            Properties::load_from(&settings_file_path())
+        } {
             Ok(p) => (p, None, String::new()),
             Err(e) => {
                 // Move the unreadable file aside so later autosaves don't silently
@@ -73,7 +77,11 @@ impl CollectiveApp {
 
         ResolvedTheme::from_palette(&palette).apply(&cc.egui_ctx);
 
-        let shader_opt = cc.gl.as_ref().and_then(|gl| BackdropShader::new(gl).ok());
+        let shader_opt = cc
+            .gl
+            .as_ref()
+            .filter(|_| custom_chrome)
+            .and_then(|gl| BackdropShader::new(gl).ok());
         let shader = Arc::new(Mutex::new(shader_opt));
 
         let initial_tab = match std::env::var("COLLECTIVE_TEST_TAB").ok().as_deref() {
@@ -92,7 +100,10 @@ impl CollectiveApp {
             tab: initial_tab,
             prep_tasks: 0,
             launch_stage: None,
+            preparation: None,
+            offline_launch: false,
             running_games: 0,
+            close_prompt: false,
             dl_progress: None,
             loader_update: None,
             client_update: None,
@@ -101,7 +112,9 @@ impl CollectiveApp {
             client_can_rollback: false,
             profile_installed: false,
             log_path: None,
-            error_log: None,
+            reports: HashMap::new(),
+            diagnostic_preview: None,
+            repair_result: None,
             java_setup_error: None,
             log_text: String::new(),
             log_last_refresh: Instant::now(),
@@ -113,14 +126,20 @@ impl CollectiveApp {
             profiles: Vec::new(),
             selected_profile: String::new(),
             new_profile: None,
+            profile_transfer: None,
             install_dir_dirty: false,
             loaded_profile_dir: None,
+            catalog: Default::default(),
+            probe: None,
+            probe_log: None,
             mods_subtab: if std::env::var("COLLECTIVE_TEST_SUBTAB").as_deref() == Ok("installed") {
                 ModsSubTab::Installed
             } else {
                 ModsSubTab::Catalog
             },
             mod_update: None,
+            rollback_available: false,
+            confirm_mod_rollback: None,
             available_updates: HashMap::new(),
             mod_kind: ContentKind::Mod,
             mod_mc: default_mc,
@@ -151,6 +170,7 @@ impl CollectiveApp {
             sync_shared,
             reduce_motion,
             custom_chrome,
+            smoke_frames: smoke.then_some(3),
             logo_tex,
             typing_feedback: HashMap::new(),
             hyprland_requested: false,
@@ -169,25 +189,16 @@ impl CollectiveApp {
             tab_anim_start: None,
             tab_slide_dir: 0.0,
         };
+        if smoke {
+            return app;
+        }
+        app.refresh_profiles();
         if initial_tab == Tab::Mods {
-            app.mod_results = vec![
-                ModEntry {
-                    id: "AANobbMI".to_string(),
-                    title: "Sodium".to_string(),
-                    description:
-                        "A modern rendering engine for Minecraft that greatly improves performance."
-                            .to_string(),
-                    icon_url: String::new(),
-                    downloads: 120_000_000,
-                },
-                ModEntry {
-                    id: "PtjYWJkn".to_string(),
-                    title: "Sodium Extra".to_string(),
-                    description: "Extra options for Sodium.".to_string(),
-                    icon_url: String::new(),
-                    downloads: 50_000_000,
-                },
-            ];
+            if app.mods_subtab == ModsSubTab::Installed {
+                app.refresh_installed_mods();
+            } else {
+                app.refresh_catalog();
+            }
         }
         let tx_upd = app.tx.clone();
         app.rt.spawn(async move {
@@ -195,7 +206,6 @@ impl CollectiveApp {
                 tx_upd.send(UiEvent::LoaderUpdate(tag, url));
             }
         });
-        app.refresh_profiles();
         // Leftovers of an interrupted Modrinth install/update (older than 1 h).
         let cleanup_root = app.install_root();
         app.rt
@@ -211,20 +221,16 @@ impl CollectiveApp {
             return;
         }
         if self.error_queue.len() >= 8 {
-            self.error_queue.pop_front();
+            if let Some(old) = self.error_queue.pop_front() {
+                self.reports.remove(&old);
+            }
         }
         self.error_queue.push_back(err);
     }
 
     pub(super) fn dismiss_error(&mut self) {
         if let Some(err) = self.error_queue.pop_front() {
-            if self
-                .error_log
-                .as_ref()
-                .is_some_and(|(message, _)| message == &err)
-            {
-                self.error_log = None;
-            }
+            self.reports.remove(&err);
             if self.java_setup_error.as_deref() == Some(err.as_str()) {
                 self.java_setup_error = None;
             }
@@ -235,9 +241,47 @@ impl CollectiveApp {
         self.props.save_to(&settings_file_path())
     }
 
+    pub(super) fn autosave(&mut self) {
+        if let Err(e) = self.save_props() {
+            self.show_error(e);
+        }
+    }
+
+    pub(super) fn commit_directory(&mut self) {
+        if !self.install_dir_dirty {
+            return;
+        }
+        self.install_dir_dirty = false;
+        self.install_dir = self.install_dir.trim().to_owned();
+        if self.install_dir.is_empty() {
+            self.install_dir = self
+                .props
+                .get("directory", &default_root_dir().to_string_lossy());
+        }
+        self.props.set("directory", self.install_dir.clone());
+        self.autosave();
+        self.refresh_profiles();
+    }
+
+    pub(super) fn catalog_matches_filters(&self) -> bool {
+        !self.catalog.loading
+            && self.last_mod_kind == self.mod_kind
+            && self.last_mod_mc == self.mod_mc
+            && self.last_mod_query == self.mod_query.trim()
+    }
+
+    pub(super) fn refresh_catalog(&mut self) {
+        if self.mod_results.is_empty() || !self.catalog_matches_filters() {
+            self.search_mods(false);
+        } else {
+            self.mods_status = format!("Показано: {}", self.mod_results.len());
+        }
+    }
+
     pub(super) fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                UiEvent::OpenFailed(err) => self.show_error(err),
                 UiEvent::Status(s) => {
                     self.status = s.clone();
                     if self.tab == Tab::Mods {
@@ -252,6 +296,7 @@ impl CollectiveApp {
                 }
                 UiEvent::GameSpawned => {
                     self.launch_stage = None;
+                    self.preparation = None;
                     self.prep_tasks = self.prep_tasks.saturating_sub(1);
                     if self.prep_tasks == 0 {
                         self.dl_progress = None;
@@ -266,7 +311,12 @@ impl CollectiveApp {
                         };
                     }
                 }
-                UiEvent::GameSetupFailed(e, path) => {
+                UiEvent::GameSetupFailed(e, source) => {
+                    if self.probe_log.as_ref() == Some(&source.log) {
+                        self.probe_log = None;
+                        self.probe = None;
+                    }
+                    self.preparation = None;
                     self.java_setup_error =
                         matches!(self.launch_stage.take(), Some(LaunchStage::Java))
                             .then(|| e.clone());
@@ -278,16 +328,63 @@ impl CollectiveApp {
                         self.status = "Ошибка запуска".to_string();
                     }
                     self.refresh_launch_state();
-                    self.error_log = path.map(|path| (e.clone(), path));
+                    if e == CANCELLED {
+                        self.status = CANCELLED.into();
+                        self.java_setup_error = None;
+                        continue;
+                    }
+                    self.reports.insert(e.clone(), source);
                     self.show_error(e);
                 }
-                UiEvent::GameExited(res, path) => {
+                UiEvent::RepairFinished(summary) => {
+                    self.preparation = None;
+                    self.launch_stage = None;
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    self.dl_progress = None;
+                    self.refresh_launch_state();
+                    self.status = "Профиль проверен".into();
+                    self.repair_result = Some(summary);
+                }
+                UiEvent::ProfileArchiveSelected(result) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    match result {
+                        Ok((path, name, mc)) => {
+                            self.profile_transfer = Some(ProfileTransferDialog {
+                                action: ProfileTransfer::Import { path, mc },
+                                name,
+                                include_worlds: false,
+                            });
+                        }
+                        Err(error) => self.show_error(error),
+                    }
+                }
+                UiEvent::ProfileTransferFinished(result) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    match result {
+                        Ok(Some((mc, name))) => {
+                            self.change_minecraft_version(mc);
+                            self.select_profile(name);
+                            self.status = "Профиль готов".into();
+                        }
+                        Ok(None) => self.status = "Готово".into(),
+                        Err(err) => self.show_error(err),
+                    }
+                }
+                UiEvent::GameExited(res, source) => {
+                    if self.probe_log.as_ref() == Some(&source.log) {
+                        self.probe_log = None;
+                        if let Some(probe) = self.probe.as_mut() {
+                            probe.result = Some(res.is_err());
+                        }
+                    } else if source.isolated && res.is_ok() {
+                        self.repair_result=Some(format!("Пробный запуск завершён без ошибки. Проверь пользовательские моды, паки и настройки исходного профиля.\n\nПапка теста сохранена отдельно\n{}",source.profile_root.display()));
+                    }
                     self.running_games = self.running_games.saturating_sub(1);
                     if let Err(e) = res {
                         if self.prep_tasks == 0 && self.running_games == 0 {
                             self.status = "Minecraft завершился с ошибкой".to_string();
                         }
-                        self.error_log = Some((e.clone(), path));
+                        self.reports.insert(e.clone(), source);
                         self.show_error(e);
                     } else if self.prep_tasks == 0 {
                         self.status = match self.running_games {
@@ -297,6 +394,7 @@ impl CollectiveApp {
                         };
                     }
                 }
+                UiEvent::DiagnosticReady(report) => self.diagnostic_preview = Some(report),
                 UiEvent::ClientUpdateChecked {
                     mc,
                     generation,
@@ -339,6 +437,11 @@ impl CollectiveApp {
                         }
                     }
                 }
+                UiEvent::Versions(id, list) => {
+                    if let Some(detail) = self.catalog.detail.as_mut().filter(|d| d.id == id) {
+                        detail.versions = Some(list);
+                    }
+                }
                 UiEvent::ModsSearchOk {
                     generation,
                     append,
@@ -351,6 +454,7 @@ impl CollectiveApp {
                     has_more,
                 } => {
                     if generation == self.search_generation {
+                        self.catalog.loading = false;
                         if append {
                             self.mod_results.extend(results);
                         } else {
@@ -375,7 +479,8 @@ impl CollectiveApp {
                 }
                 UiEvent::ModsSearchErr { generation, err } => {
                     if generation == self.search_generation {
-                        if self.last_mod_mc != self.mod_mc || self.last_mod_kind != self.mod_kind {
+                        self.catalog.loading = false;
+                        if !self.catalog_matches_filters() {
                             self.mod_results.clear();
                             self.selected_mod_idx = None;
                         }
@@ -383,13 +488,22 @@ impl CollectiveApp {
                         self.mod_more_enabled = false;
                     }
                 }
-                UiEvent::ModInstallDone(res) => {
+                UiEvent::RestorePlan(result) => {
                     self.prep_tasks = self.prep_tasks.saturating_sub(1);
-                    self.refresh_installed_mods();
-                    if let Err(e) = res {
-                        self.status = "Ошибка установки".to_string();
-                        self.mods_status = self.status.clone();
-                        self.show_error(e);
+                    self.confirm_restore(result);
+                }
+                UiEvent::JarsSelected(paths) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    self.ask_import(paths);
+                }
+                UiEvent::LibraryReport(res) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    match res {
+                        Ok(msg) => {
+                            self.mods_status = "Проверка завершена".into();
+                            self.repair_result = Some(msg);
+                        }
+                        Err(e) => self.show_error(e),
                     }
                 }
                 UiEvent::ModUpdateChecked { root, mc, result } => {
@@ -416,7 +530,15 @@ impl CollectiveApp {
                     self.prep_tasks = self.prep_tasks.saturating_sub(1);
                     self.refresh_installed_mods();
                     match res {
-                        Ok(message) => self.mods_status = message,
+                        Ok(message) => {
+                            if !message.contains("отменено") {
+                                self.remember_change(&message);
+                            }
+                            self.mods_status = message.lines().next().unwrap_or_default().into();
+                            if message.contains('\n') {
+                                self.repair_result = Some(message);
+                            }
+                        }
                         Err(err) => self.show_error(err),
                     }
                 }
@@ -464,10 +586,10 @@ impl CollectiveApp {
                     }
                 }
                 UiEvent::PickedInstallDir(folder) => {
-                    if self.launch_stage.is_none() {
+                    if self.prep_tasks == 0 {
                         self.install_dir = folder.to_string_lossy().to_string();
-                        self.install_dir_dirty = false;
-                        self.refresh_profiles();
+                        self.install_dir_dirty = true;
+                        self.commit_directory();
                     }
                 }
                 UiEvent::PickedJava(path) => {
@@ -552,15 +674,32 @@ impl CollectiveApp {
         });
     }
 
-    pub(super) fn start_install(&mut self) {
+    pub(super) fn start_install(&mut self, repair: bool) {
+        self.start_game(repair, false)
+    }
+
+    pub(super) fn start_game(&mut self, repair: bool, isolated: bool) {
+        self.launch(repair, isolated, None);
+    }
+    pub(super) fn launch(
+        &mut self,
+        repair: bool,
+        isolated: bool,
+        probe: Option<crate::recovery::Probe>,
+    ) {
+        if self.prep_tasks != 0 {
+            return;
+        }
         let Some(target) = find_target(&self.selected_mc) else {
             return;
         };
-        if self.install_dir_dirty {
-            self.install_dir_dirty = false;
-            self.refresh_profiles();
-        }
-        let (win_width, win_height) = match self.validate_settings() {
+        self.commit_directory();
+        let settings = if repair {
+            Ok((None, None))
+        } else {
+            self.validate_settings()
+        };
+        let (win_width, win_height) = match settings {
             Ok(dims) => dims,
             Err(e) => {
                 self.show_error(e);
@@ -594,15 +733,33 @@ impl CollectiveApp {
 
         let profile_dir = profile_root(&root_abs, target.mc, &self.selected_profile);
         let game_dir = profile_dir.join(target.mc);
+        let run_root = if isolated {
+            profile_dir
+                .join(".diagnostic")
+                .join(launcher::unique_stamp())
+        } else {
+            profile_dir.clone()
+        };
         let log_path = launcher::new_game_log(&game_dir);
+        if let Some(session) = &probe {
+            if session.root != self.mods_root_dir() || session.mc != self.selected_mc {
+                self.show_error("Профиль изменился. Начни проверку заново.");
+                return;
+            }
+            self.probe = probe.clone();
+            self.probe_log = Some(log_path.clone());
+        }
         let user = self.username.trim().to_string();
         let custom_mode = self.java_mode_custom;
         let preferred_java = self.java_path.trim().to_string();
         let ram_mb = self.ram_mb;
         let gc_preset = self.gc_preset.clone();
         let extra_jvm_args = self.extra_jvm_args.trim().to_string();
-        let sync_shared = self.sync_shared;
+        let sync_shared = self.sync_shared && !isolated;
         let tx = self.tx.clone();
+        let offline = self.offline_launch && !repair;
+        let preparation = Preparation::new();
+        self.preparation = Some(preparation.clone());
 
         self.prep_tasks += 1;
         self.dl_progress = None;
@@ -610,23 +767,45 @@ impl CollectiveApp {
         self.status = format!("Подготовка Minecraft {}…", target.mc);
 
         self.rt.spawn(async move {
+            let mut source = ReportSource {
+                minecraft: target.mc.into(),
+                profile_root: run_root.clone(),
+                isolated,
+                finding: None,
+                log: log_path.clone(),
+                java_major: None,
+                username: user.clone(),
+            };
+            if let Some(session) = probe {
+                let dest = run_root.clone();
+                if let Err(e) = tokio::task::spawn_blocking(move || session.stage(&dest))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                {
+                    tx.send(UiEvent::GameSetupFailed(e.clone(), source.diagnose(&e)));
+                    return;
+                }
+            }
             let tx_client = tx.clone();
             let tx_client_prog = tx.clone();
-            let client_jar = match launcher::ensure_client_jar_with_progress(
-                target.mc,
-                &game_dir.join("mods").join("collective.jar"),
-                move |msg| {
-                    tx_client.send(UiEvent::Status(msg.to_string()));
-                },
-                move |prog| {
-                    tx_client_prog.send(UiEvent::Progress(prog));
-                },
-            )
-            .await
+            let client_jar = match preparation
+                .wait(launcher::ensure_client_jar_with_progress(
+                    target.mc,
+                    &game_dir.join("mods").join("collective.jar"),
+                    offline,
+                    repair,
+                    move |msg| {
+                        tx_client.send(UiEvent::Status(msg.to_string()));
+                    },
+                    move |prog| {
+                        tx_client_prog.send(UiEvent::Progress(prog));
+                    },
+                ))
+                .await
             {
                 Ok(p) => p,
                 Err(e) => {
-                    tx.send(UiEvent::GameSetupFailed(e, None));
+                    tx.send(UiEvent::GameSetupFailed(e.clone(), source.diagnose(&e)));
                     return;
                 }
             };
@@ -634,26 +813,30 @@ impl CollectiveApp {
             tx.send(UiEvent::LaunchStage(LaunchStage::Java));
             tx.send(UiEvent::Status(format!("Поиск Java {}…", target.java)));
             let java_res = if custom_mode {
-                java::custom_async(target.java, &preferred_java).await
+                preparation
+                    .wait(java::custom_async(target.java, &preferred_java))
+                    .await
             } else {
                 let tx_java = tx.clone();
                 let tx_java_prog = tx.clone();
-                java::find_or_download_with_progress(
-                    target.java,
-                    &preferred_java,
-                    move |msg| {
-                        tx_java.send(UiEvent::Status(msg.to_string()));
-                    },
-                    move |prog| {
-                        tx_java_prog.send(UiEvent::Progress(prog));
-                    },
-                )
-                .await
+                preparation
+                    .wait(java::find_or_download_with_progress(
+                        target.java,
+                        &preferred_java,
+                        offline,
+                        move |msg| {
+                            tx_java.send(UiEvent::Status(msg.to_string()));
+                        },
+                        move |prog| {
+                            tx_java_prog.send(UiEvent::Progress(prog));
+                        },
+                    ))
+                    .await
             };
             let java_bin = match java_res {
                 Ok(p) => p,
                 Err(e) => {
-                    tx.send(UiEvent::GameSetupFailed(e, None));
+                    tx.send(UiEvent::GameSetupFailed(e.clone(), source.diagnose(&e)));
                     return;
                 }
             };
@@ -663,11 +846,22 @@ impl CollectiveApp {
             let tx_log = tx.clone();
             let tx_started = tx.clone();
             let tx_prog = tx.clone();
+            let tx_transfer = tx.clone();
+            let report_transfer = move |msg: &str| tx_transfer.send(UiEvent::Status(msg.into()));
+            let java_major = std::sync::atomic::AtomicU32::new(0);
+            let set_major = |major| java_major.store(major, Ordering::Relaxed);
+            let options = launcher::LaunchOptions {
+                offline,
+                repair,
+                preparation: &preparation,
+                transfer: &report_transfer,
+                java_detected: &set_major,
+            };
             let spawned = Arc::new(AtomicBool::new(false));
             let spawned_cb = spawned.clone();
             let cfg = launcher::LaunchConfig {
                 target,
-                root: &profile_dir,
+                root: &run_root,
                 resources_root: &root_abs,
                 user: &user,
                 java_path: &java_bin,
@@ -682,6 +876,7 @@ impl CollectiveApp {
             };
             let res = launcher::run_game_with_progress(
                 cfg,
+                &options,
                 move |msg| {
                     tx_log.send(UiEvent::Status(msg.to_string()));
                 },
@@ -695,16 +890,20 @@ impl CollectiveApp {
             )
             .await;
 
-            if spawned.load(Ordering::SeqCst) {
-                tx.send(UiEvent::GameExited(res, log_path));
-            } else {
-                let err = res
-                    .err()
-                    .unwrap_or_else(|| "Не удалось запустить Minecraft".to_string());
-                tx.send(UiEvent::GameSetupFailed(
-                    err,
-                    log_path.is_file().then_some(log_path),
-                ));
+            if let Err(err) = &res {
+                source = source.diagnose(err);
+            }
+            let major = java_major.load(Ordering::Relaxed);
+            source.java_major = (major > 0).then_some(major);
+            match res {
+                Ok(launcher::LaunchOutcome::Repaired(summary)) => {
+                    tx.send(UiEvent::RepairFinished(summary))
+                }
+                Ok(launcher::LaunchOutcome::Played) => tx.send(UiEvent::GameExited(Ok(()), source)),
+                Err(err) if spawned.load(Ordering::SeqCst) => {
+                    tx.send(UiEvent::GameExited(Err(err), source))
+                }
+                Err(err) => tx.send(UiEvent::GameSetupFailed(err, source)),
             }
         });
     }
@@ -713,25 +912,36 @@ impl CollectiveApp {
         let query = self.mod_query.trim().to_string();
         let version = self.mod_mc.clone();
         let kind = self.mod_kind;
-        if append
-            && (query != self.last_mod_query
-                || version != self.last_mod_mc
-                || kind != self.last_mod_kind)
-        {
-            self.mod_offset = 0;
-            self.search_mods(false);
+        self.catalog.detail = None;
+        self.catalog.loading = false;
+        if self.catalog.favorites {
+            self.search_generation += 1;
+            self.mod_results = self
+                .favorites()
+                .into_iter()
+                .filter(|m| {
+                    format!("{} {}", m.title, m.author)
+                        .to_lowercase()
+                        .contains(&query.to_lowercase())
+                })
+                .collect();
+            self.selected_mod_idx = None;
+            self.mod_more_enabled = false;
+            self.last_mod_query = query;
+            self.last_mod_mc = version;
+            self.last_mod_kind = kind;
+            self.mods_status = format!("В избранном: {}", self.mod_results.len());
             return;
         }
-        let offset = if append { self.mod_offset } else { 0 };
+        let filter = self.catalog.filter;
+        let matches = self.catalog_matches_filters();
+        let append = append && matches;
         if !append {
             self.mod_offset = 0;
-            if version != self.last_mod_mc || kind != self.last_mod_kind {
-                // Results for another content type / version must not stay selectable:
-                // installing them would use the new kind with an old project id.
-                self.mod_results.clear();
-                self.selected_mod_idx = None;
-            }
+            self.mod_results.clear();
+            self.selected_mod_idx = None;
         }
+        let offset = self.mod_offset;
         self.search_generation += 1;
         let generation = self.search_generation;
         self.mod_more_enabled = false;
@@ -739,7 +949,7 @@ impl CollectiveApp {
 
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            match modrinth::search_content_page(kind, &query, &version, offset).await {
+            match modrinth::search_content_page(kind, &query, &version, offset, filter).await {
                 Ok(page) => {
                     tx.send(UiEvent::ModsSearchOk {
                         generation,
@@ -760,7 +970,7 @@ impl CollectiveApp {
         });
     }
 
-    pub(super) fn install_selected_mod(&mut self) {
+    pub(super) fn install_selected_mod(&mut self, version_choice: Option<(String, String)>) {
         if self.prep_tasks > 0 {
             return;
         }
@@ -771,7 +981,7 @@ impl CollectiveApp {
             return;
         };
         // Install with the filters the results were fetched for, not the current pickers.
-        if self.last_mod_mc != self.mod_mc || self.last_mod_kind != self.mod_kind {
+        if !self.catalog_matches_filters() {
             return;
         }
         let version = self.last_mod_mc.clone();
@@ -782,36 +992,57 @@ impl CollectiveApp {
         self.status = format!("Установка {}…", entry.title);
         self.mods_status = self.status.clone();
         let tx = self.tx.clone();
+        let (preferred, label) = match version_choice {
+            Some((id, label)) => (Some(id), label),
+            None => (None, "автовыбор".to_string()),
+        };
         self.rt.spawn(async move {
             let tx_log = tx.clone();
-            let res = modrinth::install_content(kind, &entry.id, &version, &root, move |msg| {
-                tx_log.send(UiEvent::Status(msg.to_string()));
-            })
+            let res = modrinth::install_content(
+                kind,
+                preferred.as_deref(),
+                &entry.id,
+                &version,
+                &root,
+                move |msg| {
+                    tx_log.send(UiEvent::Status(msg.to_string()));
+                },
+            )
             .await;
             if res.is_ok() {
                 tx.send(UiEvent::Status(format!("Установлено: {}", entry.title)));
             }
-            tx.send(UiEvent::ModInstallDone(res));
+            tx.send(UiEvent::ModChangeDone(
+                res.map(|_| format!("Установлено: {} ({})", entry.title, label)),
+            ));
         });
     }
 
-    pub(super) fn check_mod_update(&mut self, item: InstalledMod) {
+    pub(super) fn check_mod_update(&mut self, item: InstalledMod, cached: Option<ModUpdate>) {
         let root = self.mods_root_dir();
         let mc = self.mod_mc.clone();
         let tx = self.tx.clone();
         self.prep_tasks += 1;
         self.mods_status = format!("Проверка обновления {}…", item.name);
         self.rt.spawn(async move {
-            let result = modrinth::check_mod_update(root.clone(), mc.clone(), item)
-                .await
-                .map(|result| result.map(Box::new));
+            let found = match cached {
+                Some(update) => Ok(Some(update)),
+                None => modrinth::check_mod_update(root.clone(), mc.clone(), item).await,
+            };
+            let result = match found {
+                Ok(Some(update)) => modrinth::prepare_mod_update(update)
+                    .await
+                    .map(|plan| Some(Box::new(plan))),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
             tx.send(UiEvent::ModUpdateChecked { root, mc, result });
         });
     }
 
-    pub(super) fn apply_mod_update(&mut self, update: Box<ModUpdate>) {
+    pub(super) fn apply_mod_update(&mut self, update: Box<PreparedModUpdate>) {
         self.prep_tasks += 1;
-        self.mods_status = format!("Обновление {}…", update.item.name);
+        self.mods_status = format!("Обновление {}…", update.update.item.name);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let status = tx.clone();
@@ -819,7 +1050,25 @@ impl CollectiveApp {
                 status.send(UiEvent::Status(message.into()))
             })
             .await
-            .map(|()| format!("Обновлён: {}", update.item.name));
+            .map(|()| {
+                format!(
+                    "Обновлён: {} · {} → {}",
+                    update.update.item.name,
+                    update.update.current_version,
+                    update.update.available_version
+                )
+            });
+            tx.send(UiEvent::ModChangeDone(result));
+        });
+    }
+
+    pub(super) fn rollback_mods(&mut self, root: PathBuf, mc: String) {
+        self.prep_tasks += 1;
+        self.mods_status = "Восстанавливаем моды…".into();
+        let tx = self.tx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = crate::mod_rollback::rollback(&root, &mc)
+                .map(|()| "Последнее обновление модов отменено".into());
             tx.send(UiEvent::ModChangeDone(result));
         });
     }
@@ -842,6 +1091,9 @@ impl CollectiveApp {
     }
 
     pub(super) fn request_icon(&mut self, url: &str) {
+        self.request_image(url, false)
+    }
+    pub(super) fn request_image(&mut self, url: &str, preview: bool) {
         if url.is_empty() || self.icon_cache.contains_key(url) || self.icon_inflight.contains(url) {
             return;
         }
@@ -862,7 +1114,7 @@ impl CollectiveApp {
         let url_owned = url.to_string();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let img = fetch_mod_icon(&url_owned).await;
+            let img = fetch_mod_icon(&url_owned, preview).await;
             tx.send(UiEvent::IconLoaded {
                 url: url_owned,
                 image: img,
@@ -1053,6 +1305,7 @@ impl CollectiveApp {
     }
 
     pub(super) fn refresh_profiles(&mut self) {
+        self.catalog.detail = None;
         self.profiles = list_profiles(&self.install_root(), &self.selected_mc);
         let profile = self.props.get(&self.profile_key(), "");
         self.selected_profile = if self.profiles.contains(&profile) {
@@ -1063,6 +1316,7 @@ impl CollectiveApp {
         // Only reload Java/JVM fields when the effective profile actually changed, so
         // unsaved edits in Settings survive unrelated refreshes.
         let profile_dir = self.mods_root_dir();
+        self.rollback_available = crate::mod_rollback::available(&profile_dir, &self.mod_mc);
         if self.loaded_profile_dir.as_ref() != Some(&profile_dir) {
             self.load_profile_settings();
             self.loaded_profile_dir = Some(profile_dir);
@@ -1087,7 +1341,7 @@ impl CollectiveApp {
         self.selected_mc = mc.clone();
         self.mod_mc = mc.clone();
         self.props.set("version", mc);
-        let _ = self.save_props();
+        self.autosave();
         self.refresh_profiles();
         self.client_update = None;
         self.check_client_update(false);
@@ -1095,7 +1349,7 @@ impl CollectiveApp {
 
     pub(super) fn create_profile(&mut self, name: String) -> Result<(), String> {
         let name = name.trim();
-        if name == DEFAULT_PROFILE {
+        if name.to_lowercase() == DEFAULT_PROFILE.to_lowercase() {
             return Err("Это имя основного профиля".into());
         }
         if !valid_profile_name(name) {
@@ -1104,9 +1358,122 @@ impl CollectiveApp {
                     .into(),
             );
         }
-        crate::config::create_profile(&self.install_root(), &self.selected_mc, name)?;
-        self.select_profile(name.into());
+        if self.prep_tasks != 0 {
+            return Err("Дождись завершения текущей операции".into());
+        }
+        let root = self.install_root();
+        let mc = self.selected_mc.clone();
+        let name = name.to_owned();
+        let tx = self.tx.clone();
+        self.prep_tasks += 1;
+        self.status = "Создание профиля…".into();
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::config::create_profile(&root, &mc, &name)?;
+                Ok(Some((mc, name)))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            tx.send(UiEvent::ProfileTransferFinished(result));
+        });
         Ok(())
+    }
+
+    pub(super) fn pick_profile_archive(&mut self) {
+        self.prep_tasks += 1;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("Профиль Collective", &["zip"])
+                .pick_file()
+                .await
+            else {
+                tx.send(UiEvent::ProfileTransferFinished(Ok(None)));
+                return;
+            };
+            let path = file.path().to_path_buf();
+            let result = tokio::task::spawn_blocking(move || {
+                let (name, mc) = crate::profiles::inspect_profile_archive(&path)?;
+                Ok((path, name, mc))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            tx.send(UiEvent::ProfileArchiveSelected(result));
+        });
+    }
+
+    pub(super) fn transfer_profile(&mut self, dialog: ProfileTransferDialog) {
+        let name = dialog.name.trim().to_string();
+        if !matches!(dialog.action, ProfileTransfer::Export)
+            && (!valid_profile_name(&name) || name.to_lowercase() == DEFAULT_PROFILE.to_lowercase())
+        {
+            self.show_error(
+                "Введи новое имя профиля (до 24 букв, цифр, пробелов, дефисов или символов _).",
+            );
+            self.profile_transfer = Some(dialog);
+            return;
+        }
+        let root = self.install_root();
+        let mc = self.selected_mc.clone();
+        let old_name = self.selected_profile.clone();
+        let ram_mb = self.ram_mb;
+        let gc = self.gc_preset.clone();
+        let extra = self.extra_jvm_args.clone();
+        let java = self.java_mode_custom.then(|| self.java_path.clone());
+        let tx = self.tx.clone();
+        self.prep_tasks += 1;
+        self.status = "Перенос профиля…".into();
+        self.rt.spawn(async move {
+            let output = if matches!(dialog.action, ProfileTransfer::Export) {
+                let label = if old_name.is_empty() {
+                    "Collective"
+                } else {
+                    &old_name
+                };
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .add_filter("Профиль Collective", &["zip"])
+                    .set_file_name(format!("{label}-{mc}.zip"))
+                    .save_file()
+                    .await
+                else {
+                    tx.send(UiEvent::ProfileTransferFinished(Ok(None)));
+                    return;
+                };
+                Some(file.path().to_path_buf())
+            } else {
+                None
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                let source = crate::profiles::ProfileSource {
+                    root: &root,
+                    mc: &mc,
+                    name: &old_name,
+                    ram_mb,
+                    gc: &gc,
+                    include_worlds: dialog.include_worlds,
+                };
+                match dialog.action {
+                    ProfileTransfer::Clone => {
+                        crate::profiles::clone_profile(&source, &name, &extra, java.as_deref())?;
+                        Ok(Some((mc, name)))
+                    }
+                    ProfileTransfer::Export => {
+                        crate::profiles::export_profile(
+                            &source,
+                            output.as_deref().expect("export path was selected"),
+                        )?;
+                        Ok(None)
+                    }
+                    ProfileTransfer::Import { path, mc } => {
+                        crate::profiles::import_profile(&root, &path, &mc, &name)?;
+                        Ok(Some((mc, name)))
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            tx.send(UiEvent::ProfileTransferFinished(result));
+        });
     }
 
     /// One batched Modrinth request for every installed mod; failures (offline) are silent
@@ -1130,9 +1497,19 @@ impl CollectiveApp {
         });
     }
 
+    pub(super) fn open_installed(&mut self) {
+        self.switch_tab(Tab::Mods);
+        self.mods_subtab = ModsSubTab::Installed;
+        self.catalog.local_query.clear();
+        self.mod_kind = ContentKind::Mod;
+        self.refresh_installed_mods();
+    }
     pub(super) fn refresh_installed_mods(&mut self) {
+        self.rollback_available =
+            crate::mod_rollback::available(&self.mods_root_dir(), &self.mod_mc);
         // Opens every jar to read fabric.mod.json: keep that off the UI thread.
         self.available_updates.clear();
+        self.installed_mods.clear();
         let root = self.mods_root_dir();
         let mc = self.mod_mc.clone();
         let kind = self.mod_kind;

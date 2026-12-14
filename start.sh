@@ -1,11 +1,11 @@
-#!/usr/bin/env bash
-set -euo pipefail
-cd -- "$(dirname -- "$0")"
+#!/bin/sh
+set -eu
+CDPATH= cd -- "$(dirname -- "$0")" || exit 1
 
-if [[ -x ./collective-launcher ]]; then
+if [ -x ./collective-launcher ]; then
   exec ./collective-launcher "$@"
 fi
-if [[ -x ./target/release/collective-launcher ]]; then
+if [ -x ./target/release/collective-launcher ]; then
   exec ./target/release/collective-launcher "$@"
 fi
 

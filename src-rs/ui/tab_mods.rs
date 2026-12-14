@@ -4,6 +4,7 @@ use super::*;
 
 impl CollectiveApp {
     pub(super) fn render_mods_tab(&mut self, ui: &mut egui::Ui, theme: &ResolvedTheme) {
+        self.project_dialog(ui.ctx(), theme);
         let compact = ui.available_height() < 245.0;
         ui.spacing_mut().item_spacing.y = if compact { 5.0 } else { LAYOUT_GAP };
         let avail_w = ui.available_width();
@@ -51,6 +52,8 @@ impl CollectiveApp {
                     if sub == ModsSubTab::Installed {
                         self.mods_status = "Обновление списка…".to_string();
                         self.refresh_installed_mods();
+                    } else {
+                        self.refresh_catalog();
                     }
                 }
             }
@@ -69,11 +72,9 @@ impl CollectiveApp {
                     .mods_root_dir()
                     .join(&self.mod_mc)
                     .join(self.mod_kind.folder_name());
-                let _ = std::fs::create_dir_all(&target_dir);
-                let _ = open::that(&target_dir);
+                self.tx.open_external(target_dir, true);
             }
         });
-
         let versions: Vec<&str> = TARGETS.iter().map(|t| t.mc).collect();
         let kinds = [
             ContentKind::Mod.label(),
@@ -85,6 +86,9 @@ impl CollectiveApp {
         let mut selected_mc = self.mod_mc.clone();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = LAYOUT_GAP;
+            if self.prep_tasks > 0 {
+                ui.disable();
+            }
             // Version sits under «Каталог», type spans «Установленные» + «Папка».
             let ver_w = half_w;
             let kind_w = (avail_w - ver_w - LAYOUT_GAP).max(110.0);
@@ -134,11 +138,8 @@ impl CollectiveApp {
             );
         }
         if self.mods_subtab == ModsSubTab::Installed {
-            let list_h = if compact {
-                (ui.available_height() - 58.0).max(30.0)
-            } else {
-                (ui.available_height() - 48.0).max(120.0)
-            };
+            self.installed_toolbar(ui);
+            let list_h = (ui.available_height() - 48.0).max(30.0);
             let mut action_toggle: Option<InstalledMod> = None;
             let mut action_delete: Option<InstalledMod> = None;
             let mut action_update: Option<InstalledMod> = None;
@@ -162,7 +163,20 @@ impl CollectiveApp {
                             );
                         });
                     } else {
-                        let list = self.installed_mods.clone();
+                        let q = self.catalog.local_query.trim().to_lowercase();
+                        let list: Vec<_> = self
+                            .installed_mods
+                            .iter()
+                            .filter(|it| {
+                                format!("{} {} {}", it.name, it.filename, it.version)
+                                    .to_lowercase()
+                                    .contains(&q)
+                            })
+                            .cloned()
+                            .collect();
+                        if list.is_empty() {
+                            ui.label("Нет совпадений");
+                        }
                         let icon_keys: Vec<String> =
                             list.iter().map(|it| self.request_local_icon(it)).collect();
                         egui::ScrollArea::vertical()
@@ -236,9 +250,12 @@ impl CollectiveApp {
                                                         };
                                                         ui.add(
                                                             egui::Label::new(
-                                                                RichText::new(sub)
-                                                                    .color(theme.muted)
-                                                                    .size(10.5),
+                                                                RichText::new(format!(
+                                                                    "{} · {sub}",
+                                                                    modrinth::file_size(item.bytes)
+                                                                ))
+                                                                .color(theme.muted)
+                                                                .size(10.5),
                                                             )
                                                             .truncate(),
                                                         );
@@ -324,8 +341,8 @@ impl CollectiveApp {
 
             if let Some(item) = action_update {
                 match self.available_updates.get(&item.path) {
-                    Some(update) => self.mod_update = Some(Box::new(update.clone())),
-                    None => self.check_mod_update(item),
+                    Some(update) => self.check_mod_update(item, Some(update.clone())),
+                    None => self.check_mod_update(item, None),
                 }
             }
 
@@ -338,11 +355,25 @@ impl CollectiveApp {
                 let tx = self.tx.clone();
                 self.prep_tasks += 1;
                 self.mods_status = format!("Изменение: {}…", item.name);
+                let profile = if self.selected_profile.is_empty() {
+                    DEFAULT_PROFILE.to_string()
+                } else {
+                    self.selected_profile.clone()
+                };
+                let mc = self.mod_mc.clone();
                 self.rt.spawn_blocking(move || {
                     // A panic must still produce an event, otherwise `prep_tasks` never returns
                     // to zero and every action button stays disabled until restart.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if delete {
+                            if rfd::MessageDialog::new()
+                                .set_title("Удалить файл из профиля?")
+                                .set_description(format!("Профиль «{profile}» · Minecraft {mc}\n{}\nУдаление нельзя отменить.", item.filename))
+                                .set_level(rfd::MessageLevel::Warning)
+                                .set_buttons(rfd::MessageButtons::YesNo)
+                                .show() != rfd::MessageDialogResult::Yes {
+                                return Ok("Удаление отменено".into());
+                            }
                             modrinth::delete_installed_mod_with_shared(&root, &shared_root, &item)
                                 .map(|()| format!("Удалён: {}", item.name))
                         } else {
@@ -361,19 +392,19 @@ impl CollectiveApp {
                 });
             }
 
-            if tonal_button(
-                ui,
-                "Обновить список",
-                true,
-                Vec2::new(avail_w, ROW_H),
-                self.reduce_motion,
-                theme,
-            )
-            .clicked()
-            {
-                self.mods_status = "Обновление списка…".to_string();
-                self.refresh_installed_mods();
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Обновить список").clicked() {
+                    self.mods_status = "Обновление списка…".into();
+                    self.refresh_installed_mods();
+                }
+                if self.mod_kind == ContentKind::Mod
+                    && ui
+                        .add_enabled(self.prep_tasks == 0, egui::Button::new("Проверить моды"))
+                        .clicked()
+                {
+                    self.inspect_mods();
+                }
+            });
             return;
         }
 
@@ -409,11 +440,8 @@ impl CollectiveApp {
             }
         });
 
-        let list_h = if compact {
-            (ui.available_height() - 64.0).max(28.0)
-        } else {
-            (ui.available_height() - 53.0).max(48.0)
-        };
+        self.catalog_toolbar(ui);
+        let list_h = (ui.available_height() - 9.).max(40.);
         egui::Frame::none()
             .fill(theme.mod_list_bg)
             .rounding(Rounding::same(12.0))
@@ -423,17 +451,25 @@ impl CollectiveApp {
                 ui.set_max_height(list_h);
                 if self.mod_results.is_empty() {
                     ui.centered_and_justified(|ui| {
+                        if self.mod_more_enabled && ui.button("Ещё").clicked() {
+                            self.search_mods(true);
+                            return;
+                        }
                         ui.label(
-                            RichText::new("Нет результатов — попробуй другой запрос")
-                                .color(theme.muted)
-                                .size(12.0),
+                            RichText::new(if self.catalog.loading {
+                                "Поиск…"
+                            } else if self.catalog.favorites {
+                                "Здесь появятся избранные проекты"
+                            } else {
+                                "Нет результатов — попробуй другой запрос"
+                            })
+                            .color(theme.muted)
+                            .size(12.0),
                         );
                     });
                 } else {
                     let entries = self.mod_results.clone();
-                    for e in &entries {
-                        self.request_icon(&e.icon_url);
-                    }
+
                     egui::ScrollArea::vertical()
                         .max_height(list_h - 8.0)
                         .min_scrolled_height(if compact { 0.0 } else { 64.0 })
@@ -441,122 +477,23 @@ impl CollectiveApp {
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             for (idx, entry) in entries.iter().enumerate() {
-                                let selected = self.selected_mod_idx == Some(idx);
-                                let row_w = (ui.available_width() - 12.0).max(180.0);
-                                let text_w = (row_w - 16.0 - 48.0 - 11.0).max(80.0);
-                                let row_resp = egui::Frame::none()
-                                    .fill(if selected {
-                                        theme.selected
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .rounding(Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::same(8.0))
-                                    .show(ui, |ui| {
-                                        ui.set_width(row_w - 16.0);
-                                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                                            ui.spacing_mut().item_spacing.x = 11.0;
-                                            let (icon_rect, _) = ui.allocate_exact_size(
-                                                Vec2::new(48.0, 48.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().rect_filled(
-                                                icon_rect,
-                                                Rounding::same(10.0),
-                                                theme.mod_icon_bg,
-                                            );
-                                            if let Some(Some(tex)) =
-                                                self.icon_cache.get(&entry.icon_url)
-                                            {
-                                                egui::Image::new(tex)
-                                                    .rounding(Rounding::same(10.0))
-                                                    .paint_at(ui, icon_rect);
-                                            } else {
-                                                draw_diamond_icon(
-                                                    ui.painter(),
-                                                    icon_rect.center(),
-                                                    7.5,
-                                                    theme.accent,
-                                                );
-                                            }
-
-                                            ui.allocate_ui_with_layout(
-                                                Vec2::new(text_w, 48.0),
-                                                Layout::top_down(Align::LEFT),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                                    ui.set_max_width(text_w);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&entry.title)
-                                                                .color(theme.text)
-                                                                .font(bold_font(13.0)),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                    let desc =
-                                                        if entry.description.trim().is_empty() {
-                                                            "Описание отсутствует"
-                                                        } else {
-                                                            &entry.description
-                                                        };
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(desc)
-                                                                .color(theme.muted)
-                                                                .size(11.0),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} загрузок",
-                                                            format_downloads(entry.downloads)
-                                                        ))
-                                                        .color(theme.muted)
-                                                        .size(10.0),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    })
-                                    .response;
-                                if row_resp.interact(egui::Sense::click()).clicked() {
-                                    self.selected_mod_idx = Some(idx);
-                                }
+                                self.catalog_row(ui, idx, entry, theme);
+                            }
+                            if self.mod_more_enabled
+                                && ui
+                                    .add_sized(
+                                        [ui.available_width(), 32.],
+                                        egui::Button::new("Показать ещё"),
+                                    )
+                                    .clicked()
+                            {
+                                self.search_mods(true);
+                            }
+                            if self.catalog.loading {
+                                ui.spinner();
                             }
                         });
                 }
             });
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = LAYOUT_GAP;
-            let can_install = self.selected_mod_idx.is_some() && self.prep_tasks == 0;
-            let install_w = main_w;
-            if primary_button(
-                ui,
-                self.mod_kind.install_button(),
-                can_install,
-                install_w,
-                self.reduce_motion,
-                theme,
-            )
-            .clicked()
-            {
-                self.install_selected_mod();
-            }
-            if tonal_button(
-                ui,
-                "Ещё",
-                self.mod_more_enabled,
-                Vec2::new(SIDE_BUTTON_W, PRIMARY_H),
-                self.reduce_motion,
-                theme,
-            )
-            .clicked()
-            {
-                self.search_mods(true);
-            }
-        });
     }
 }

@@ -2,10 +2,10 @@
 setlocal
 cd /d "%~dp0"
 
-cargo test --offline
+cargo test --locked --offline
 if errorlevel 1 exit /b 1
 
-cargo build --release --offline
+cargo build --release --locked --offline
 if errorlevel 1 exit /b 1
 
 start /wait /b "" target\release\collective-launcher.exe --self-test

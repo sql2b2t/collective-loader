@@ -4,12 +4,13 @@ use crate::config::{
 };
 use crate::java::java_major;
 use crate::lock::{same_lock_root, with_install_lock_async, RunningGameGuard};
+use crate::preparation::Preparation;
 use futures::stream::{self, StreamExt};
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha1::{Digest as _, Sha1};
+use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -17,7 +18,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
@@ -37,6 +40,20 @@ pub struct LaunchConfig<'a> {
     pub win_height: Option<u32>,
     pub sync_shared: bool,
     pub log_path: &'a Path,
+}
+
+pub struct LaunchOptions<'a> {
+    pub offline: bool,
+    pub repair: bool,
+    pub preparation: &'a Preparation,
+    pub transfer: &'a (dyn Fn(&str) + Sync),
+    pub java_detected: &'a (dyn Fn(u32) + Sync),
+}
+
+#[derive(Debug)]
+pub enum LaunchOutcome {
+    Played,
+    Repaired(String),
 }
 
 struct TempFileGuard {
@@ -79,6 +96,80 @@ pub fn current_arch() -> &'static str {
         "x86" => "x86",
         other => other,
     }
+}
+
+// The JVM may run under emulation and therefore differ from the launcher's architecture.
+fn java_architecture(path: &Path) -> Option<String> {
+    let mut cmd = Command::new(path);
+    cmd.args(["-XshowSettings:properties", "-version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = no_window(&mut cmd).spawn().ok()?;
+    // A JVM properties dump can fill a small Windows pipe before the VM exits.
+    let stderr = child.stderr.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
+        parse_java_architecture(&String::from_utf8_lossy(&bytes))
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                return reader.join().ok()?;
+            }
+            Ok(None) if start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn parse_java_architecture(output: &str) -> Option<String> {
+    let value = output.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once('=')?;
+        (key.trim() == "os.arch").then(|| value.trim())
+    })?;
+    Some(
+        match value {
+            "x86_64" | "x64" | "amd64" => "amd64",
+            "arm64" | "aarch64" => "aarch64",
+            "i386" | "i486" | "i586" | "i686" | "x86" => "x86",
+            other => other,
+        }
+        .to_string(),
+    )
+}
+
+// Mojang's modern manifests list multiple native classifiers with the same OS rule.
+// They contain identically named resources, so only the JVM's matching JAR belongs on the classpath.
+fn native_classifier_matches(name: &str, os: &str, arch: &str) -> bool {
+    let Some(classifier) = name.split(':').nth(3) else {
+        return true;
+    };
+    let Some(native) = classifier.strip_prefix("natives-") else {
+        return true;
+    };
+    let (native_os, native_arch) = match native {
+        "linux" => ("linux", "amd64"),
+        "linux-arm64" => ("linux", "aarch64"),
+        "linux-arm32" => ("linux", "arm"),
+        "macos" | "macos-patch" | "osx" => ("osx", "amd64"),
+        "macos-arm64" | "osx-arm64" => ("osx", "aarch64"),
+        "windows" => ("windows", "amd64"),
+        "windows-arm64" => ("windows", "aarch64"),
+        "windows-x86" => ("windows", "x86"),
+        _ => return true,
+    };
+    native_os == os && native_arch == arch
 }
 
 pub fn parse_os_version_output(os_kind: &str, output: &str) -> Option<String> {
@@ -447,7 +538,7 @@ pub fn gc_preset_flags(preset: &str) -> &'static [&'static str] {
     }
 }
 
-fn unique_stamp() -> String {
+pub(crate) fn unique_stamp() -> String {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -459,18 +550,22 @@ fn unique_stamp() -> String {
 /// How many per-launch logs are kept in `launcher-logs/` (including the one being created).
 const MAX_GAME_LOGS: usize = 20;
 
-/// Picks the oldest logs to delete so that, after adding one more, at most `keep` remain.
+/// Picks the oldest logs to delete so that, after opening the new file, at most `keep` remain.
 /// Log names start with a zero-padded timestamp, so lexical order is chronological.
 fn logs_to_prune(mut logs: Vec<PathBuf>, keep: usize) -> Vec<PathBuf> {
     logs.sort();
-    let excess = (logs.len() + 1).saturating_sub(keep);
+    let excess = logs.len().saturating_sub(keep);
     logs.truncate(excess);
     logs
 }
 
 pub fn new_game_log(game_dir: &Path) -> PathBuf {
     let dir = game_dir.join("launcher-logs");
-    let existing: Vec<PathBuf> = fs::read_dir(&dir)
+    dir.join(format!("{}.log", unique_stamp()))
+}
+
+fn prune_game_logs(dir: &Path) {
+    let existing: Vec<PathBuf> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -481,7 +576,6 @@ pub fn new_game_log(game_dir: &Path) -> PathBuf {
         // A log still held open by a running game (Windows) simply fails to delete.
         let _ = fs::remove_file(old);
     }
-    dir.join(format!("{}.log", unique_stamp()))
 }
 
 pub fn latest_game_log(game_dir: &Path) -> PathBuf {
@@ -670,7 +764,7 @@ impl ClientVersion {
 
     fn validated_path(&self, cache: &Path, mc: &str) -> Option<PathBuf> {
         let path = self.path(cache)?;
-        (verify_file_hashes(&path, "", &self.sha256).ok()?
+        (verify_file_hashes(&path, "", &self.sha256, false).ok()?
             && validate_client_jar(&path, mc).is_ok())
         .then_some(path)
     }
@@ -758,17 +852,16 @@ pub async fn check_client_update(mc: &str) -> Result<Option<String>, String> {
 
 fn client_update_needed(cache: &Path, mc: &str, asset: &ReleaseClientAsset) -> bool {
     if let Some(active) = ClientCache::read(&client_cache_path(cache, mc)).active {
-        return !release_matches(&active, asset)
-            || !active.path(cache).is_some_and(|path| path.is_file());
+        return !release_matches(&active, asset) || active.validated_path(cache, mc).is_none();
     }
     // Legacy install (before versioned cache state): a bare collective-<mc>.jar + optional tag.
     let legacy = cache.join(format!("collective-{mc}.jar"));
-    if !legacy.is_file() {
+    if validate_client_jar(&legacy, mc).is_err() {
         return true;
     }
     let legacy_tag = read_tag_marker(&cache.join(format!("collective-{mc}.tag")));
     let hash_matches = (!asset.sha256.is_empty())
-        .then(|| verify_file_hashes(&legacy, "", &asset.sha256).unwrap_or(false));
+        .then(|| verify_file_hashes(&legacy, "", &asset.sha256, false).unwrap_or(false));
     legacy_update_needed(legacy_tag.as_deref(), &asset.tag, hash_matches)
 }
 
@@ -780,7 +873,7 @@ fn legacy_update_needed(
     hash_matches: Option<bool>,
 ) -> bool {
     match (legacy_tag, hash_matches) {
-        (Some(tag), _) if tag == remote_tag => false,
+        (Some(tag), None) if tag == remote_tag => false,
         (_, Some(matches)) => !matches,
         // Known, different tag and nothing else to compare.
         (Some(_), None) => true,
@@ -835,12 +928,14 @@ pub async fn ensure_client_jar<F>(mc: &str, installed: &Path, report: F) -> Resu
 where
     F: FnMut(&str) + Send,
 {
-    ensure_client_jar_with_progress(mc, installed, report, |_| {}).await
+    ensure_client_jar_with_progress(mc, installed, false, false, report, |_| {}).await
 }
 
 pub async fn ensure_client_jar_with_progress<F, P>(
     mc: &str,
     installed: &Path,
+    offline: bool,
+    repair: bool,
     mut report: F,
     on_progress: P,
 ) -> Result<PathBuf, String>
@@ -863,10 +958,19 @@ where
             .map_err(|e| format!("Ошибка проверки JAR Collective: {e}"))?;
     if let Some((path, warning)) = cached {
         match warning {
+            Some(_) if repair && !offline => {
+                report("Восстановление повреждённого клиента…");
+                return update_client(mc, installed, report, on_progress).await;
+            }
             Some(warning) => report(&warning),
             None => report("Использую локальную версию Collective"),
         }
         return Ok(path);
+    }
+    if offline {
+        return Err(format!(
+            "Для офлайн-запуска нужен локальный Collective для Minecraft {mc}"
+        ));
     }
     update_client(mc, installed, report, on_progress).await
 }
@@ -916,6 +1020,10 @@ where
             "",
             &asset.sha256,
             |got, total| {
+                let received = got as f64 / (1024.0 * 1024.0);
+                report(&format!(
+                    "Collective · {received:.1} МБ получено · остался 1 файл"
+                ));
                 on_progress(
                     total
                         .filter(|&total| total > 0)
@@ -941,10 +1049,10 @@ fn activate_client_jar(
     validate_client_jar(staged, mc)?;
     let version = ClientVersion {
         tag,
-        sha256: hash_file(staged, true)?,
+        sha256: sha256_file(staged)?,
     };
     let dest = version.path(cache).expect("SHA-256 computed locally");
-    if !verify_file_hashes(&dest, "", &version.sha256)? {
+    if !verify_file_hashes(&dest, "", &version.sha256, false)? {
         fs::rename(staged, &dest)
             .map_err(|e| format!("Не удалось сохранить JAR Collective: {e}"))?;
     }
@@ -958,7 +1066,7 @@ fn activate_client_jar(
     state.previous = if previous.is_some() {
         previous
     } else if let Some(local) = unversioned_client_jar(cache, mc, installed) {
-        let sha256 = hash_file(&local, true)?;
+        let sha256 = sha256_file(&local)?;
         if sha256 == version.sha256 {
             None
         } else {
@@ -968,7 +1076,7 @@ fn activate_client_jar(
                 sha256,
             };
             let prior_path = prior.path(cache).expect("SHA-256 computed locally");
-            if !verify_file_hashes(&prior_path, "", &prior.sha256)? {
+            if !verify_file_hashes(&prior_path, "", &prior.sha256, false)? {
                 let backup = cache.join(format!("client-{}.bak", unique_stamp()));
                 let _guard = TempFileGuard::new(backup.clone());
                 fs::copy(&local, &backup)
@@ -1215,7 +1323,7 @@ pub(crate) async fn load_launch_metadata(
     http: &Client,
     version_dir: &Path,
     target: &Target,
-    prefer_cache: bool,
+    offline: bool,
 ) -> Result<(Value, Value), String> {
     let cache = version_dir.join(format!("launch-metadata-{}.json", target.loader));
     let cache_fresh = fs::metadata(&cache)
@@ -1223,7 +1331,7 @@ pub(crate) async fn load_launch_metadata(
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age < LAUNCH_METADATA_MAX_AGE);
-    if prefer_cache || cache_fresh {
+    if offline || cache_fresh {
         if let Ok(bytes) = fs::read(&cache) {
             if let Ok((version, profile)) = serde_json::from_slice::<(Value, Value)>(&bytes) {
                 if launch_metadata_is_valid(&version, &profile, target.mc) {
@@ -1231,6 +1339,12 @@ pub(crate) async fn load_launch_metadata(
                 }
             }
         }
+    }
+    if offline {
+        return Err(format!(
+            "Для офлайн-запуска не хватает метаданных Minecraft {} и Fabric",
+            target.mc
+        ));
     }
 
     let fetched = async {
@@ -1287,54 +1401,87 @@ pub(crate) async fn load_launch_metadata(
     Ok((version, profile))
 }
 
-fn hash_file(path: &Path, use_sha256: bool) -> Result<String, String> {
+fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file =
         File::open(path).map_err(|e| format!("Не удалось открыть {}: {e}", path.display()))?;
+    hash_reader::<Sha256>(&mut file)
+}
+
+fn hash_reader<D: Digest>(reader: &mut impl Read) -> Result<String, String> {
+    let mut hash = D::new();
     let mut buf = [0u8; 65536];
-    if use_sha256 {
-        let mut h = Sha256::new();
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("Ошибка чтения: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Ошибка чтения: {e}"))?;
+        if n == 0 {
+            return Ok(hex::encode(hash.finalize()));
         }
-        Ok(hex::encode(h.finalize()))
-    } else {
-        let mut h = Sha1::new();
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("Ошибка чтения: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-        }
-        Ok(hex::encode(h.finalize()))
+        hash.update(&buf[..n]);
     }
 }
 
-fn verify_file_hashes(path: &Path, sha1: &str, sha256: &str) -> Result<bool, String> {
+fn hash_mismatch(
+    file: &mut File,
+    sha1: &str,
+    sha256: &str,
+) -> Result<Option<&'static str>, String> {
+    if !sha1.is_empty() && !hash_reader::<Sha1>(file)?.eq_ignore_ascii_case(sha1) {
+        return Ok(Some("SHA-1"));
+    }
+    if !sha256.is_empty() {
+        if !sha1.is_empty() {
+            file.rewind()
+                .map_err(|e| format!("Ошибка перемотки файла: {e}"))?;
+        }
+        if !hash_reader::<Sha256>(file)?.eq_ignore_ascii_case(sha256) {
+            return Ok(Some("SHA-256"));
+        }
+    }
+    Ok(None)
+}
+
+fn verify_file_hashes(
+    path: &Path,
+    sha1: &str,
+    sha256: &str,
+    recheck: bool,
+) -> Result<bool, String> {
     if !path.is_file() {
         return Ok(false);
     }
     if sha1.is_empty() && sha256.is_empty() {
         return Ok(false);
     }
-    let ok1 = sha1.is_empty() || hash_file(path, false)? == sha1;
-    let ok2 = sha256.is_empty() || hash_file(path, true)? == sha256;
-    Ok(ok1 && ok2)
+    if !recheck && crate::cache::is_verified(path, sha1, sha256) {
+        return Ok(true);
+    }
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Не удалось открыть {}: {e}", path.display())),
+    };
+    let before = crate::cache::file_stamp(&file);
+    if hash_mismatch(&mut file, sha1, sha256)?.is_some() {
+        return Ok(false);
+    }
+    Ok(before.is_none_or(|stamp| crate::cache::mark_verified(path, &file, stamp, sha1, sha256)))
 }
 
 /// Async wrapper around [`verify_file_hashes`]: hashing large files must not block the async
 /// worker threads (assets are fetched 16 at a time via `buffer_unordered`).
 async fn verify_file_hashes_async(path: &Path, sha1: &str, sha256: &str) -> Result<bool, String> {
+    verify_file_hashes_with_policy(path, sha1, sha256, false).await
+}
+
+async fn verify_file_hashes_with_policy(
+    path: &Path,
+    sha1: &str,
+    sha256: &str,
+    recheck: bool,
+) -> Result<bool, String> {
     let (path, sha1, sha256) = (path.to_path_buf(), sha1.to_string(), sha256.to_string());
-    tokio::task::spawn_blocking(move || verify_file_hashes(&path, &sha1, &sha256))
+    tokio::task::spawn_blocking(move || verify_file_hashes(&path, &sha1, &sha256, recheck))
         .await
         .map_err(|e| format!("Ошибка проверки контрольной суммы: {e}"))?
 }
@@ -1345,18 +1492,38 @@ async fn hash_mismatch_async(
     sha1: &str,
     sha256: &str,
 ) -> Result<Option<&'static str>, String> {
+    if sha1.is_empty() && sha256.is_empty() {
+        return Ok(None);
+    }
     let (path, sha1, sha256) = (path.to_path_buf(), sha1.to_string(), sha256.to_string());
     tokio::task::spawn_blocking(move || {
-        if !sha1.is_empty() && hash_file(&path, false)? != sha1 {
-            return Ok(Some("SHA-1"));
-        }
-        if !sha256.is_empty() && hash_file(&path, true)? != sha256 {
-            return Ok(Some("SHA-256"));
-        }
-        Ok(None)
+        let mut file =
+            File::open(&path).map_err(|e| format!("Не удалось открыть {}: {e}", path.display()))?;
+        hash_mismatch(&mut file, &sha1, &sha256)
     })
     .await
     .map_err(|e| format!("Ошибка проверки контрольной суммы: {e}"))?
+}
+
+#[derive(Clone, Copy, Default)]
+struct FilePolicy {
+    size: Option<u64>,
+    offline: bool,
+    recheck: bool,
+}
+
+async fn verify_unsigned_jar(path: &Path) -> bool {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = File::open(path)?;
+        let mut archive = ZipArchive::new(file)?;
+        for index in 0..archive.len() {
+            std::io::copy(&mut archive.by_index(index)?, &mut std::io::sink())?;
+        }
+        Ok::<bool, zip::result::ZipError>(!archive.is_empty())
+    })
+    .await
+    .is_ok_and(|result| matches!(result, Ok(true)))
 }
 
 pub async fn fetch_file(
@@ -1366,11 +1533,22 @@ pub async fn fetch_file(
     sha1: &str,
     sha256: &str,
 ) -> Result<(), String> {
-    fetch_file_checked(http, url, dest, sha1, sha256, None, |_, _| {}).await
+    fetch_file_checked(
+        http,
+        url,
+        dest,
+        sha1,
+        sha256,
+        FilePolicy::default(),
+        |_, _| {},
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Like [`fetch_file`], but with the expected size from the metadata (Mojang libraries and
 /// assets provide one): an existing file of a different size is re-downloaded without hashing.
+#[cfg(test)]
 pub async fn fetch_file_sized(
     http: &Client,
     url: &str,
@@ -1379,7 +1557,13 @@ pub async fn fetch_file_sized(
     sha256: &str,
     expected_size: Option<u64>,
 ) -> Result<(), String> {
-    fetch_file_checked(http, url, dest, sha1, sha256, expected_size, |_, _| {}).await
+    let policy = FilePolicy {
+        size: expected_size,
+        ..FilePolicy::default()
+    };
+    fetch_file_checked(http, url, dest, sha1, sha256, policy, |_, _| {})
+        .await
+        .map(|_| ())
 }
 
 pub async fn fetch_file_with_progress<P>(
@@ -1393,7 +1577,17 @@ pub async fn fetch_file_with_progress<P>(
 where
     P: FnMut(u64, Option<u64>) + Send,
 {
-    fetch_file_checked(http, url, dest, sha1, sha256, None, on_progress).await
+    fetch_file_checked(
+        http,
+        url,
+        dest,
+        sha1,
+        sha256,
+        FilePolicy::default(),
+        on_progress,
+    )
+    .await
+    .map(|_| ())
 }
 
 const DOWNLOAD_ATTEMPTS: u32 = 3;
@@ -1492,9 +1686,9 @@ async fn fetch_file_checked<P>(
     dest: &Path,
     sha1: &str,
     sha256: &str,
-    expected_size: Option<u64>,
+    policy: FilePolicy,
     mut on_progress: P,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     P: FnMut(u64, Option<u64>) + Send,
 {
@@ -1502,14 +1696,25 @@ where
         // No checksum to verify against: an existing file is the best we can do (e.g. Fabric
         // intermediary/loader libraries ship without sha1). Re-downloading them every launch
         // wastes ~3 MB and time without adding any integrity guarantee.
-        if sha1.is_empty() && sha256.is_empty() {
-            return Ok(());
-        }
         // A size mismatch already proves the file is stale/corrupt: skip hashing it.
-        let size_ok = expected_size.is_none_or(|size| size == meta.len());
-        if size_ok && verify_file_hashes_async(dest, sha1, sha256).await? {
-            return Ok(());
+        let size_ok = policy.size.is_none_or(|size| size == meta.len());
+        if size_ok {
+            let valid = if sha1.is_empty() && sha256.is_empty() {
+                let check_zip = (policy.recheck || policy.offline)
+                    && dest
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"));
+                !check_zip || verify_unsigned_jar(dest).await
+            } else {
+                verify_file_hashes_with_policy(dest, sha1, sha256, policy.recheck).await?
+            };
+            if valid {
+                return Ok(false);
+            }
         }
+    }
+    if policy.offline {
+        return Err(format!("Нет локальной исправной копии {}", dest.display()));
     }
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
@@ -1542,18 +1747,35 @@ where
     if let Some(kind) = hash_mismatch_async(&temp, sha1, sha256).await? {
         return Err(format!("{kind} не совпал: {url}"));
     }
+    if let Some(size) = policy.size {
+        if !fs::metadata(&temp).is_ok_and(|meta| meta.len() == size) {
+            return Err(format!("Размер скачанного файла не совпал: {url}"));
+        }
+    }
+    if policy.recheck
+        && sha1.is_empty()
+        && sha256.is_empty()
+        && dest
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        && !verify_unsigned_jar(&temp).await
+    {
+        return Err(format!("Загружен повреждённый JAR: {url}"));
+    }
 
     match replace_file_atomic(&temp, dest) {
         Ok(()) => {
             guard.disarm();
-            Ok(())
+            // The download was checked under its temporary name. Cache it after verifying the
+            // published path on the next launch so a concurrent replacement cannot inherit it.
+            Ok(true)
         }
         Err(err) => {
             if verify_file_hashes_async(dest, sha1, sha256)
                 .await
                 .unwrap_or(false)
             {
-                Ok(())
+                Ok(false)
             } else {
                 Err(format!("Не удалось сохранить {}: {err}", dest.display()))
             }
@@ -1565,7 +1787,7 @@ where
 pub const MAX_FABRIC_MOD_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_ASSET_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 
-pub fn fabric_mod_id(path: &Path) -> Option<String> {
+pub(crate) fn fabric_metadata(path: &Path) -> Option<Value> {
     let file = File::open(path).ok()?;
     let mut archive = ZipArchive::new(file).ok()?;
     let entry = archive.by_name("fabric.mod.json").ok()?;
@@ -1577,14 +1799,44 @@ pub fn fabric_mod_id(path: &Path) -> Option<String> {
         .take(MAX_FABRIC_MOD_JSON_BYTES)
         .read_to_string(&mut text)
         .ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
-    val.get("id")
+    serde_json::from_str(&text).ok()
+}
+pub fn fabric_mod_id(path: &Path) -> Option<String> {
+    fabric_metadata(path)?
+        .get("id")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-fn fabric_mc_dep_matches(expr: &str, mc: &str) -> bool {
+pub(crate) fn managed_mod_conflicts(
+    path: &Path,
+    filename: &str,
+    lower: &str,
+    id: Option<&str>,
+) -> bool {
+    if filename != lower {
+        return true;
+    }
+    if id.is_some() {
+        return !managed_file_allows_id(lower, id);
+    }
+    // Let the normal installer repair damaged managed JARs. Preserve readable files that
+    // belong to some other mod or are not Fabric JARs, as well as symlinks.
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return true;
+    }
+    let Ok(file) = File::open(path) else {
+        return true;
+    };
+    match ZipArchive::new(file) {
+        Ok(mut archive) => archive.by_name("fabric.mod.json").is_err(),
+        Err(zip::result::ZipError::InvalidArchive(_)) => false,
+        Err(_) => true,
+    }
+}
+
+pub(crate) fn fabric_mc_dep_matches(expr: &str, mc: &str) -> bool {
     let terms: Vec<&str> = expr.split_whitespace().collect();
     if terms.is_empty() {
         return false;
@@ -1651,12 +1903,12 @@ pub fn validate_client_jar(src: &Path, mc: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_client(src: &Path, dest: &Path, mc: &str, already_running: bool) -> Result<(), String> {
+fn copy_client(src: &Path, dest: &Path, mc: &str, already_running: bool) -> Result<bool, String> {
     validate_client_jar(src, mc)?;
     if dest.is_file() {
-        if let (Ok(h1), Ok(h2)) = (hash_file(src, true), hash_file(dest, true)) {
+        if let (Ok(h1), Ok(h2)) = (sha256_file(src), sha256_file(dest)) {
             if h1 == h2 {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -1667,10 +1919,11 @@ fn copy_client(src: &Path, dest: &Path, mc: &str, already_running: bool) -> Resu
     let _guard = TempFileGuard::new(staged.clone());
     fs::copy(src, &staged)
         .and_then(|_| fs::rename(&staged, dest))
+        .map(|_| true)
         .map_err(|err| format!("Не удалось скопировать клиент: {err}"))
 }
 
-fn collect_args(arr: Option<&Vec<Value>>, sys_ver: &str, sys_os: &str) -> Vec<String> {
+fn collect_args(arr: Option<&Vec<Value>>, sys_ver: &str, sys_os: &str, arch: &str) -> Vec<String> {
     let mut out = Vec::new();
     let Some(items) = arr else {
         return out;
@@ -1679,7 +1932,7 @@ fn collect_args(arr: Option<&Vec<Value>>, sys_ver: &str, sys_os: &str) -> Vec<St
         if let Some(s) = item.as_str() {
             out.push(s.to_string());
         } else if item.is_object() {
-            if !allowed(item, sys_ver, sys_os) {
+            if !allowed_with_arch(item, sys_ver, sys_os, arch) {
                 continue;
             }
             if let Some(val) = item.get("value") {
@@ -1708,7 +1961,17 @@ where
     F: FnMut(&str) + Send,
     G: FnMut() + Send,
 {
-    run_game_with_progress(cfg, log, on_game_started, |_| {}).await
+    let preparation = Preparation::new();
+    let options = LaunchOptions {
+        offline: false,
+        repair: false,
+        preparation: &preparation,
+        transfer: &|_| {},
+        java_detected: &|_| {},
+    };
+    run_game_with_progress(cfg, &options, log, on_game_started, |_| {})
+        .await
+        .map(|_| ())
 }
 
 /// Validates a server-provided name used as a single file name component (e.g. Mojang's
@@ -1773,12 +2036,160 @@ struct SharedGameFiles {
     asset_index_id: String,
 }
 
+struct GameDownload {
+    url: String,
+    dest: PathBuf,
+    sha1: String,
+    sha256: String,
+    size: Option<u64>,
+}
+
+impl GameDownload {
+    fn new(
+        url: impl Into<String>,
+        dest: PathBuf,
+        sha1: &str,
+        sha256: &str,
+        size: Option<u64>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            dest,
+            sha1: sha1.into(),
+            sha256: sha256.into(),
+            size,
+        }
+    }
+}
+
+struct GameDownloads<'a> {
+    options: &'a LaunchOptions<'a>,
+    bytes: std::sync::atomic::AtomicU64,
+    changes: std::sync::Mutex<Vec<String>>,
+}
+
+impl GameDownloads<'_> {
+    async fn batch(
+        &self,
+        http: &Client,
+        label: &str,
+        jobs: Vec<GameDownload>,
+        parallel: usize,
+        progress: &mut (impl FnMut(Option<f32>) + Send),
+    ) -> Result<(), String> {
+        let total = jobs.len();
+        let remaining = AtomicUsize::new(total);
+        let last = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
+        let notify = |force| {
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if force || last.elapsed() >= Duration::from_millis(180) {
+                *last = Instant::now();
+                let bytes = self.bytes.load(Ordering::Relaxed) as f64;
+                let remaining = remaining.load(Ordering::Relaxed);
+                (self.options.transfer)(&format!(
+                    "{label} · {:.1} МБ получено · осталось {remaining}",
+                    bytes / (1024.0 * 1024.0)
+                ));
+            }
+        };
+        let mut tasks = stream::iter(jobs.into_iter().map(|job| {
+            let remaining = &remaining;
+            let notify = &notify;
+            async move {
+                let policy = FilePolicy {
+                    size: job.size,
+                    offline: self.options.offline,
+                    recheck: self.options.repair,
+                };
+                let mut last = 0;
+                let result = fetch_file_checked(
+                    http,
+                    &job.url,
+                    &job.dest,
+                    &job.sha1,
+                    &job.sha256,
+                    policy,
+                    |got, _| {
+                        let delta = if got >= last { got - last } else { got };
+                        last = got;
+                        self.bytes.fetch_add(delta, Ordering::Relaxed);
+                        notify(false);
+                    },
+                )
+                .await;
+                remaining.fetch_sub(1, Ordering::Relaxed);
+                result.map(|downloaded| downloaded.then_some(job.dest))
+            }
+        }))
+        .buffer_unordered(parallel);
+        let mut failures = Vec::new();
+        let mut failed = 0;
+        let mut done = 0;
+        let mut restored = 0;
+        let mut names = Vec::new();
+        notify(true);
+        while let Some(result) = self
+            .options
+            .preparation
+            .wait(async { Ok(tasks.next().await) })
+            .await?
+        {
+            match result {
+                Ok(Some(dest)) if self.options.repair => {
+                    restored += 1;
+                    if names.len() < 5 && label != "Ресурсы" {
+                        if let Some(name) = dest.file_name() {
+                            names.push(name.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                Err(error) => {
+                    if !self.options.offline {
+                        return Err(error);
+                    }
+                    failed += 1;
+                    if failures.len() < 8 {
+                        failures.push(error);
+                    }
+                }
+                _ => {}
+            }
+            done += 1;
+            if done % 50 == 0 || done == total {
+                progress(Some(done as f32 / total as f32));
+                notify(done == total);
+            }
+        }
+        progress(None);
+        if failed > 0 {
+            return Err(format!(
+                "Офлайн-запуск · {label} · недоступно файлов {failed}\n{}",
+                failures.join("\n")
+            ));
+        }
+        if restored > 0 {
+            let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+            changes.push(if names.is_empty() {
+                format!("{label} · восстановлено файлов: {restored}")
+            } else {
+                format!(
+                    "{label} · восстановлено файлов: {restored} ({})",
+                    names.join(", ")
+                )
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Downloads/verifies everything under `resources_root`. The caller must hold the install lock
 /// of `resources_root` so that concurrent launches never write the same shared files.
 async fn prepare_shared_files<F, P>(
     http: &Client,
     resources_root: &Path,
     target: &Target,
+    downloads: &GameDownloads<'_>,
+    java_arch: &str,
     log: &mut F,
     on_progress: &mut P,
 ) -> Result<SharedGameFiles, String>
@@ -1791,23 +2202,37 @@ where
 
     log(&format!("Получение метаданных Minecraft {}", target.mc));
     let version_dir = resources_root.join("versions").join(target.mc);
-    // `false`: honour the 24 h refresh; an offline launch still falls back to a stale cache.
-    let (version, profile) = load_launch_metadata(http, &version_dir, target, false).await?;
+    let (version, profile) = downloads
+        .options
+        .preparation
+        .wait(load_launch_metadata(
+            http,
+            &version_dir,
+            target,
+            downloads.options.offline,
+        ))
+        .await?;
     let game_jar = version_dir.join(format!("{}.jar", target.mc));
     let client_dl = &version["downloads"]["client"];
     let client_dl_url = client_dl["url"]
         .as_str()
         .ok_or("Нет URL клиента Minecraft")?;
     let client_dl_sha1 = client_dl["sha1"].as_str().unwrap_or("");
-    fetch_file_sized(
-        http,
-        client_dl_url,
-        &game_jar,
-        client_dl_sha1,
-        "",
-        client_dl["size"].as_u64(),
-    )
-    .await?;
+    downloads
+        .batch(
+            http,
+            "Minecraft",
+            vec![GameDownload::new(
+                client_dl_url,
+                game_jar.clone(),
+                client_dl_sha1,
+                "",
+                client_dl["size"].as_u64(),
+            )],
+            1,
+            on_progress,
+        )
+        .await?;
 
     log("Загрузка библиотек");
     let sys_os = current_os();
@@ -1821,12 +2246,13 @@ where
         .flatten()
         .chain(profile["libraries"].as_array().into_iter().flatten());
 
+    let mut lib_jobs: BTreeMap<PathBuf, GameDownload> = BTreeMap::new();
     for lib in all_libs {
-        if !allowed(lib, sys_ver, sys_os) {
+        if !allowed_with_arch(lib, sys_ver, sys_os, java_arch) {
             continue;
         }
         let name = lib["name"].as_str().unwrap_or("");
-        if name.is_empty() {
+        if name.is_empty() || !native_classifier_matches(name, sys_os, java_arch) {
             continue;
         }
         let art = lib.get("downloads").and_then(|d| d.get("artifact"));
@@ -1856,7 +2282,24 @@ where
             .and_then(|v| v.as_u64())
             .or_else(|| lib["size"].as_u64());
         let dest = safe_path(&libs_dir, &path_rel)?;
-        fetch_file_sized(http, &url, &dest, sha1, "", size).await?;
+        if let Some(known) = lib_jobs.get_mut(&dest) {
+            if !known.sha1.is_empty() && !sha1.is_empty() && !known.sha1.eq_ignore_ascii_case(sha1)
+            {
+                return Err(format!(
+                    "Метаданные содержат разные контрольные суммы библиотеки {name}"
+                ));
+            }
+            if known.sha1.is_empty() && !sha1.is_empty() {
+                known.url = url;
+                known.sha1 = sha1.into();
+            }
+            known.size = known.size.or(size);
+        } else {
+            lib_jobs.insert(
+                dest.clone(),
+                GameDownload::new(url, dest.clone(), sha1, "", size),
+            );
+        }
 
         let parts: Vec<&str> = name.split(':').collect();
         let key = if parts.len() >= 2 {
@@ -1874,6 +2317,15 @@ where
         }
         cp_map.insert(key, dest);
     }
+    downloads
+        .batch(
+            http,
+            "Библиотеки",
+            lib_jobs.into_values().collect(),
+            8,
+            on_progress,
+        )
+        .await?;
     cp_order.push("minecraft-client".to_string());
     cp_map.insert("minecraft-client".to_string(), game_jar);
 
@@ -1885,7 +2337,21 @@ where
     let index_path = assets_dir.join("indexes").join(format!("{aid}.json"));
     let ai_url = ai["url"].as_str().ok_or("Нет URL assetIndex")?;
     let ai_sha1 = ai["sha1"].as_str().unwrap_or("");
-    fetch_file_sized(http, ai_url, &index_path, ai_sha1, "", ai["size"].as_u64()).await?;
+    downloads
+        .batch(
+            http,
+            "Индекс ресурсов",
+            vec![GameDownload::new(
+                ai_url,
+                index_path.clone(),
+                ai_sha1,
+                "",
+                ai["size"].as_u64(),
+            )],
+            1,
+            on_progress,
+        )
+        .await?;
 
     let index_size = fs::metadata(&index_path)
         .map_err(|e| format!("Не удалось проверить assetIndex: {e}"))?
@@ -1911,38 +2377,24 @@ where
         unique_hashes.insert(h.to_string(), val["size"].as_u64());
     }
 
-    let total_assets = unique_hashes.len();
-    log(&format!("Загрузка ресурсов: {total_assets}"));
-    let done = Arc::new(AtomicUsize::new(0));
-    let mut tasks = stream::iter(unique_hashes.into_iter().map(|(h, size)| {
-        let http = http.clone();
-        let assets_dir = assets_dir.clone();
-        let done = done.clone();
-        async move {
+    let assets = unique_hashes
+        .into_iter()
+        .map(|(h, size)| {
             let prefix = &h[..2];
-            let url = format!("https://resources.download.minecraft.net/{prefix}/{h}");
-            let dest = assets_dir.join("objects").join(prefix).join(&h);
-            fetch_file_sized(&http, &url, &dest, &h, "", size).await?;
-            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-            Ok::<usize, String>(n)
-        }
-    }))
-    .buffer_unordered(16);
-
-    while let Some(res) = tasks.next().await {
-        let n = res?;
-        if n % 100 == 0 || n == total_assets {
-            let frac = if total_assets > 0 {
-                Some((n as f32 / total_assets as f32).clamp(0.0, 1.0))
-            } else {
-                None
-            };
-            on_progress(frac);
-            let pct = frac.map(|f| (f * 100.0).round() as u32).unwrap_or(100);
-            log(&format!("Ресурсы: {n}/{total_assets} ({pct}%)"));
-        }
-    }
-    on_progress(None);
+            GameDownload::new(
+                format!("https://resources.download.minecraft.net/{prefix}/{h}"),
+                assets_dir.join("objects").join(prefix).join(&h),
+                &h,
+                "",
+                size,
+            )
+        })
+        .collect();
+    downloads
+        .batch(http, "Ресурсы", assets, 16, on_progress)
+        .await?;
+    // Persist the verified-files cache off the async workers.
+    let _ = tokio::task::spawn_blocking(crate::cache::flush_verified).await;
 
     Ok(SharedGameFiles {
         version,
@@ -1972,10 +2424,11 @@ async fn sync_shared_after_exit_async(shared_root: &Path, game_dir: &Path) -> Re
 
 pub async fn run_game_with_progress<F, G, P>(
     cfg: LaunchConfig<'_>,
+    options: &LaunchOptions<'_>,
     mut log: F,
     mut on_game_started: G,
     mut on_progress: P,
-) -> Result<(), String>
+) -> Result<LaunchOutcome, String>
 where
     F: FnMut(&str) + Send,
     G: FnMut() + Send,
@@ -1983,7 +2436,7 @@ where
 {
     static USER_RE: OnceLock<Regex> = OnceLock::new();
     let user_re = USER_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_]{3,16}$").expect("valid regex"));
-    if !user_re.is_match(cfg.user) {
+    if !options.repair && !user_re.is_match(cfg.user) {
         return Err("Имя игрока: 3–16 латинских букв, цифр или _".to_string());
     }
     // `java -version` blocks for up to 5 s.
@@ -1998,6 +2451,12 @@ where
             cfg.target.java
         ));
     }
+    (options.java_detected)(major);
+    let java_probe = cfg.java_path.to_path_buf();
+    let java_arch = tokio::task::spawn_blocking(move || java_architecture(&java_probe))
+        .await
+        .map_err(|e| format!("Ошибка проверки архитектуры Java: {e}"))?
+        .ok_or_else(|| "Не удалось определить архитектуру Java".to_string())?;
 
     validate_client_jar(cfg.client_jar, cfg.target.mc)?;
 
@@ -2009,7 +2468,11 @@ where
     let client_jar = cfg.client_jar;
     let ram_mb = cfg.ram_mb;
     let gc_preset = cfg.gc_preset;
-    let extra_jvm_args = split_cli_args(cfg.extra_jvm_args)?;
+    let extra_jvm_args = if options.repair {
+        Vec::new()
+    } else {
+        split_cli_args(cfg.extra_jvm_args)?
+    };
     let win_width = cfg.win_width;
     let win_height = cfg.win_height;
     let sync_shared = cfg.sync_shared;
@@ -2019,6 +2482,19 @@ where
     let assets_dir = resources_root.join("assets");
     let mods_dir = game_dir.join("mods");
     let log_path = cfg.log_path;
+    let cds_archive = (!options.repair)
+        .then(|| {
+            cds_archive_path(
+                &game_dir,
+                java_path,
+                target,
+                gc_preset,
+                ram_mb,
+                major,
+                &extra_jvm_args,
+            )
+        })
+        .flatten();
     // Compare lock keys (canonical paths), not raw paths: `/x` and `/x/.` are the same lock and
     // the async install lock is not reentrant.
     let shared_is_root = same_lock_root(resources_root, root)?;
@@ -2029,8 +2505,16 @@ where
     // shared/ settings folder) are written, so different profiles do not serialize on it.
     // RunningGameGuard acquires a shared lock so multiple Minecraft windows can run concurrently
     // while avoiding overwriting in-use natives/JARs when another window of `mc` is active.
-    let (mut child, arg_file_guard, running_guard) = with_install_lock_async(root, || async {
+    let downloads = GameDownloads {
+        options,
+        bytes: std::sync::atomic::AtomicU64::new(0),
+        changes: std::sync::Mutex::new(Vec::new()),
+    };
+    let launch = options.preparation.wait(with_install_lock_async(root, || async {
         let (running_guard, already_running) = RunningGameGuard::acquire_shared(root, target.mc)?;
+        if options.repair && already_running {
+            return Err("Закрой Minecraft в этом профиле перед восстановлением".into());
+        }
 
         fs::create_dir_all(&mods_dir)
             .map_err(|e| format!("Не удалось создать папку модов: {e}"))?;
@@ -2068,7 +2552,7 @@ where
                 let lower = filename.to_lowercase();
                 let id = fabric_mod_id(&p).map(|s| s.to_lowercase());
                 if let Some(&managed_id) = managed.get(lower.as_str()) {
-                    if filename != lower || !managed_file_allows_id(&lower, id.as_deref()) {
+                    if managed_mod_conflicts(&p, &filename, &lower, id.as_deref()) {
                         return Err(format!(
                         "{filename} конфликтует со встроенным модом {managed_id}; перемести файл вручную"
                     ));
@@ -2084,17 +2568,11 @@ where
         }
 
         let http = build_http()?;
-        let (http_ref, game_dir_ref) = (&http, &game_dir);
+        let (http_ref, downloads_ref) = (&http, &downloads);
         let (log_ref, progress_ref) = (&mut log, &mut on_progress);
+        let java_arch = java_arch.as_str();
         let shared_phase = move || async move {
-            let files =
-                prepare_shared_files(http_ref, resources_root, target, log_ref, progress_ref)
-                    .await?;
-            // shared/ lives in the install root, so it is shared by all profiles and versions.
-            if sync_shared {
-                sync_shared_before_launch_async(resources_root, game_dir_ref).await?;
-            }
-            Ok::<_, String>(files)
+            prepare_shared_files(http_ref, resources_root, target, downloads_ref, java_arch, log_ref, progress_ref).await
         };
         let SharedGameFiles {
             version,
@@ -2122,28 +2600,46 @@ where
         let api_url = format!(
         "https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/{api_enc}/fabric-api-{api_enc}.jar"
     );
-        fetch_file(
-            &http,
-            &api_url,
-            &mods_dir.join("fabric-api.jar"),
-            "",
-            target.api_hash,
-        )
-        .await?;
-        fetch_file(
-            &http,
-            target.baritone,
-            &mods_dir.join("baritone.jar"),
-            "",
-            target.bar_hash,
-        )
-        .await?;
-        copy_client(
+        let mods = [
+            ("fabric-api.jar", api_url.as_str(), target.api_hash),
+            ("baritone.jar", target.baritone, target.bar_hash),
+        ];
+        if already_running {
+            for (name, _, hash) in mods {
+                if !verify_file_hashes_async(&mods_dir.join(name), "", hash).await? {
+                    return Err(format!("Закрой Minecraft в этом профиле для восстановления {name}"));
+                }
+            }
+        } else {
+            let jobs = mods.into_iter().map(|(name, url, hash)| {
+                GameDownload::new(url, mods_dir.join(name), "", hash, None)
+            }).collect();
+            downloads.batch(&http, "Встроенные моды", jobs, 2, &mut on_progress).await?;
+        }
+        options.preparation.commit()?;
+        let client_replaced = copy_client(
             client_jar,
             &mods_dir.join("collective.jar"),
             target.mc,
             already_running,
         )?;
+        if options.repair {
+            if client_replaced {
+                downloads.changes.lock().unwrap_or_else(|e| e.into_inner())
+                    .push("Встроенные моды · восстановлен collective.jar".into());
+            }
+            return Ok(None);
+        }
+        if sync_shared {
+            // Same lock order as launch/exit. Repair never imports profile settings.
+            if shared_is_root {
+                sync_shared_before_launch_async(resources_root, &game_dir).await?;
+            } else {
+                with_install_lock_async(resources_root, || {
+                    sync_shared_before_launch_async(resources_root, &game_dir)
+                }).await?;
+            }
+        }
 
         let computed_uuid = java_name_uuid(&format!("OfflinePlayer:{user}"));
 
@@ -2201,6 +2697,7 @@ where
             version["arguments"]["default-user-jvm"].as_array(),
             sys_ver,
             sys_os,
+            java_arch,
         );
         let mut argv: Vec<String> = Vec::new();
         let clamped_ram = ram_mb.clamp(1024, 65536);
@@ -2208,6 +2705,17 @@ where
         let preset_flags = gc_preset_flags(gc_preset);
         for flag in preset_flags {
             argv.push((*flag).to_string());
+        }
+        // Another window of this profile may be writing the archive at exit: only the first
+        // instance uses it, so two JVMs never dump into the same file.
+        let used_archive = cds_archive
+            .filter(|jsa| !already_running && cds_archive_is_writable(jsa));
+        if let Some(jsa) = &used_archive {
+            argv.push("-XX:+AutoCreateSharedArchive".to_string());
+            argv.push(format!(
+                "-XX:SharedArchiveFile={}",
+                java_visible_path(jsa).to_string_lossy()
+            ));
         }
         for flag in extra_jvm_args {
             if !flag.starts_with("-Xmx") {
@@ -2229,20 +2737,20 @@ where
                 argv.push(expanded);
             }
         }
-        for a in collect_args(version["arguments"]["jvm"].as_array(), sys_ver, sys_os) {
+        for a in collect_args(version["arguments"]["jvm"].as_array(), sys_ver, sys_os, java_arch) {
             argv.push(expand(&a)?);
         }
-        for a in collect_args(profile["arguments"]["jvm"].as_array(), sys_ver, sys_os) {
+        for a in collect_args(profile["arguments"]["jvm"].as_array(), sys_ver, sys_os, java_arch) {
             argv.push(expand(&a)?);
         }
         let main_class = profile["mainClass"]
             .as_str()
             .ok_or("В профиле Fabric нет mainClass")?;
         argv.push(main_class.to_string());
-        for a in collect_args(version["arguments"]["game"].as_array(), sys_ver, sys_os) {
+        for a in collect_args(version["arguments"]["game"].as_array(), sys_ver, sys_os, java_arch) {
             argv.push(expand(&a)?);
         }
-        for a in collect_args(profile["arguments"]["game"].as_array(), sys_ver, sys_os) {
+        for a in collect_args(profile["arguments"]["game"].as_array(), sys_ver, sys_os, java_arch) {
             argv.push(expand(&a)?);
         }
         if let (Some(w), Some(h)) = (
@@ -2303,6 +2811,7 @@ where
             .write(true)
             .open(log_path)
             .map_err(|e| format!("Не удалось открыть журнал Minecraft: {e}"))?;
+        prune_game_logs(log_dir);
         let log_err = log_out
             .try_clone()
             .map_err(|e| format!("Не удалось клонировать дескриптор лога: {e}"))?;
@@ -2311,14 +2820,31 @@ where
             .current_dir(&game_dir)
             .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err));
+        let launch_started = SystemTime::now();
         let child = no_window(&mut child_cmd)
             .spawn()
             .map_err(|e| format!("Не удалось запустить Java: {e}"))?;
 
-        Ok((child, arg_file_guard, running_guard))
-    })
-    .await?;
+        Ok(Some((child, arg_file_guard, running_guard, used_archive, launch_started)))
+    })).await?;
 
+    let Some((mut child, arg_file_guard, running_guard, used_archive, launch_started)) = launch
+    else {
+        let changes = downloads
+            .changes
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let summary = if changes.is_empty() {
+            "Профиль проверен. Восстановление файлов не потребовалось.".into()
+        } else {
+            format!(
+                "Профиль проверен. Восстановлены файлы:\n\n{}",
+                changes.join("\n")
+            )
+        };
+        return Ok(LaunchOutcome::Repaired(summary));
+    };
+    let pid = child.id();
     on_game_started();
     let status = tokio::task::spawn_blocking(move || {
         let _arg_file_guard = arg_file_guard;
@@ -2327,6 +2853,18 @@ where
     .await
     .map_err(|e| format!("Ошибка ожидания процесса: {e}"))?
     .map_err(|e| format!("Ошибка процесса Minecraft: {e}"))?;
+    // Keep the running lock until this launch's archive has been handled.
+    if let Some(jsa) = used_archive.filter(|_| !status.success()) {
+        let _ = fs::remove_file(jsa);
+    }
+    if status.success() {
+        let path = game_dir.clone();
+        if let Ok(Err(err)) =
+            tokio::task::spawn_blocking(move || crate::recovery::remember(&path)).await
+        {
+            log(&format!("Не удалось сохранить список модов: {err}"));
+        }
+    }
     drop(running_guard);
     if sync_shared {
         // Same lock order as the launch: profile, then the shared install root.
@@ -2345,6 +2883,13 @@ where
 
     if !status.success() {
         let code = status.code().unwrap_or(-1);
+        // A crash may come from a damaged file, a broken Java or a bad JVM archive: make the
+        // next launch re-check everything instead of trusting the caches.
+        crate::cache::clear_verified();
+        crate::cache::forget_java(java_path);
+        if let Some(report) = find_crash_report(&game_dir, log_path, pid, launch_started) {
+            return Err(describe_crash(code, &report));
+        }
         let tail = read_log_tail(log_path, 25);
         return if tail.is_empty() {
             Err(format!(
@@ -2359,7 +2904,281 @@ where
     }
 
     log("Minecraft завершился: код 0");
-    Ok(())
+    Ok(LaunchOutcome::Played)
+}
+
+/// Dynamic AppCDS archive for this profile/Java/Minecraft combination (JDK 19+): the JVM
+/// creates it on the first exit and maps it on later starts, which skips parsing/verifying
+/// thousands of classes. `None` when it cannot be used safely.
+fn cds_archive_path(
+    game_dir: &Path,
+    java_path: &Path,
+    target: &Target,
+    gc_preset: &str,
+    ram_mb: u32,
+    java_major: u32,
+    extra_jvm_args: &[String],
+) -> Option<PathBuf> {
+    if java_major < 19 || std::env::var_os("COLLECTIVE_NO_CDS").is_some() {
+        return None;
+    }
+    // The user manages class sharing themselves.
+    if extra_jvm_args.iter().any(|a| {
+        a.starts_with("-Xshare")
+            || a.contains("SharedArchiveFile")
+            || a.contains("ArchiveClassesAtExit")
+    }) {
+        return None;
+    }
+    let java_real = dunce::canonicalize(java_path).unwrap_or_else(|_| java_path.to_path_buf());
+    let mut h = Sha1::new();
+    h.update(java_real.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    h.update(target.mc.as_bytes());
+    h.update(b"\0");
+    h.update(target.loader.as_bytes());
+    h.update(b"\0");
+    h.update(gc_preset.to_ascii_lowercase().as_bytes());
+    h.update(b"\0");
+    h.update(if ram_mb >= 32768 { "nocoops" } else { "coops" }.as_bytes());
+    let id = hex::encode(h.finalize());
+    let path = game_dir
+        .join(".collective-cds")
+        .join(format!("{}.jsa", &id[..16]));
+    // HotSpot decodes -XX option values with the ANSI code page on Windows: a non-ASCII
+    // profile path (e.g. a Cyrillic user name) would point the JVM at a wrong file.
+    if cfg!(windows) && !path.to_string_lossy().is_ascii() {
+        return None;
+    }
+    Some(path)
+}
+
+fn cds_archive_is_writable(archive: &Path) -> bool {
+    let Some(dir) = archive.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    match fs::symlink_metadata(archive) {
+        Ok(meta) if meta.is_file() => {
+            if OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(archive)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    let probe_path = dir.join(format!(".write-test-{}", unique_stamp()));
+    let Ok(mut probe) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+    else {
+        return false;
+    };
+    let written = probe.write_all(b"\0").is_ok();
+    drop(probe);
+    let removed = fs::remove_file(&probe_path).is_ok();
+    written && removed
+}
+
+struct CrashReport {
+    path: PathBuf,
+    native: bool,
+}
+
+fn find_crash_report(
+    game_dir: &Path,
+    log_path: &Path,
+    pid: u32,
+    since: SystemTime,
+) -> Option<CrashReport> {
+    let native = game_dir.join(format!("hs_err_pid{pid}.log"));
+    if fs::metadata(&native).is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t >= since)) {
+        return Some(CrashReport {
+            path: native,
+            native: true,
+        });
+    }
+
+    // Minecraft prints the path into this process's stdout. Reports in the shared game
+    // directory may come from a different window or a previous run.
+    let log = read_log_tail(log_path, usize::MAX);
+    let raw = log
+        .lines()
+        .rev()
+        .find_map(|line| line.split_once("#@!@# Game crashed! Crash report saved to: #@!@# "))?
+        .1
+        .trim();
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        game_dir.join(path)
+    };
+    let dir = dunce::canonicalize(game_dir.join("crash-reports")).ok()?;
+    let path = dunce::canonicalize(path).ok()?;
+    let name = path.file_name()?.to_str()?;
+    (path.parent() == Some(dir.as_path())
+        && name.starts_with("crash-")
+        && name.ends_with(".txt")
+        && path.is_file())
+    .then_some(CrashReport {
+        path,
+        native: false,
+    })
+}
+
+/// Human-readable summary of a crash report: what happened and which mod is likely at fault.
+pub fn summarize_crash(text: &str, native: bool) -> (Vec<String>, Vec<String>) {
+    let filtered = text
+        .lines()
+        .filter(|line| !crate::diagnostics::is_chat(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = filtered.as_str();
+    let mut lines: Vec<String> = Vec::new();
+    let mut suspects: Vec<String> = Vec::new();
+    let mut push_suspect = |s: &str| {
+        let s = s.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+        if !s.is_empty() && !suspects.contains(&s) && suspects.len() < 4 {
+            suspects.push(s);
+        }
+    };
+    static PROVIDED: OnceLock<Regex> = OnceLock::new();
+    static MIXIN: OnceLock<Regex> = OnceLock::new();
+    static MIXIN_CFG: OnceLock<Regex> = OnceLock::new();
+    let provided =
+        PROVIDED.get_or_init(|| Regex::new(r"provided by '([^']+)'").expect("valid regex"));
+    let mixin = MIXIN.get_or_init(|| {
+        Regex::new(r"(?:Mixin apply for mod|from mod) ([A-Za-z0-9_\-]+)").expect("valid regex")
+    });
+    let mixin_cfg = MIXIN_CFG
+        .get_or_init(|| Regex::new(r"\[([A-Za-z0-9_\-]+)\.mixins?\.json:").expect("valid regex"));
+
+    if native {
+        // hs_err_pid*.log: the JVM itself died (driver, native library, out of memory).
+        let lower = text.to_ascii_lowercase();
+        let thread_failure = crate::diagnostics::thread_failure(&lower);
+        if thread_failure {
+            lines.push("Не удалось создать нативный поток Java. Проверь свободную память и системный лимит потоков.".to_string());
+        }
+        let mut it = text.lines().map(str::trim);
+        while let Some(l) = it.next() {
+            if l.starts_with("# Problematic frame:") {
+                if let Some(frame) = it.next() {
+                    lines.push(format!(
+                        "Сбой в нативном коде: {}",
+                        frame.trim_start_matches('#').trim()
+                    ));
+                }
+                break;
+            }
+            if l.starts_with("# There is insufficient memory") || l.contains("Out of Memory Error")
+            {
+                if !thread_failure {
+                    lines.push(
+                        "Java не хватило памяти системы (уменьши выделенную память)".to_string(),
+                    );
+                }
+                break;
+            }
+        }
+        if lower.contains("nvoglv")
+            || lower.contains("libnvidia")
+            || lower.contains("atio6axx")
+            || lower.contains("ig9icd")
+            || lower.contains("ig7icd")
+            || lower.contains("libgl")
+            || lower.contains("radeonsi")
+            || lower.contains("iris_dri")
+        {
+            lines.push("Похоже на проблему видеодрайвера: обнови драйвер видеокарты".to_string());
+        }
+        return (lines, suspects);
+    }
+
+    let mut all = text.lines();
+    let mut description = None;
+    while let Some(l) = all.next() {
+        if let Some(d) = l.strip_prefix("Description:") {
+            description = Some(d.trim().to_string());
+            // The exception follows after an empty line.
+            for next in all.by_ref() {
+                let n = next.trim();
+                if n.is_empty() {
+                    continue;
+                }
+                lines.push(n.chars().take(300).collect());
+                break;
+            }
+            break;
+        }
+    }
+    if let Some(d) = description.filter(|d| !d.is_empty()) {
+        lines.insert(0, format!("Этап: {d}"));
+    }
+    let mut lines_iter = text.lines().peekable();
+    while let Some(l) = lines_iter.next() {
+        let t = l.trim();
+        if let Some(rest) = t
+            .strip_prefix("Suspected Mod")
+            .and_then(|r| r.split_once(':').map(|x| x.1))
+        {
+            if !rest.trim().is_empty() && rest.trim() != "None" {
+                push_suspect(rest.split(',').next().unwrap_or(rest));
+            } else if let Some(next) = lines_iter.peek() {
+                let n = next.trim();
+                if !n.is_empty() && n != "None" {
+                    push_suspect(n.split(',').next().unwrap_or(n));
+                }
+            }
+        }
+        for c in provided.captures_iter(t) {
+            push_suspect(&c[1]);
+        }
+        for c in mixin.captures_iter(t) {
+            push_suspect(&c[1]);
+        }
+        for c in mixin_cfg.captures_iter(t) {
+            push_suspect(&c[1]);
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if crate::diagnostics::thread_failure(&lower) {
+        lines.push("Не удалось создать нативный поток Java. Проверь свободную память и системный лимит потоков.".to_string());
+    } else if lower.contains("java heap space") || lower.contains("gc overhead limit exceeded") {
+        lines.push("Minecraft не хватило памяти: увеличь память в настройках".to_string());
+    }
+    (lines, suspects)
+}
+
+fn describe_crash(code: i32, report: &CrashReport) -> String {
+    // Crash reports are small; cap the read anyway.
+    let mut text = String::new();
+    if let Ok(f) = File::open(&report.path) {
+        let _ = f.take(2 * 1024 * 1024).read_to_string(&mut text);
+    }
+    let (lines, suspects) = summarize_crash(&text, report.native);
+    let mut msg = format!("Minecraft вылетел (код {code}).");
+    for l in &lines {
+        msg.push_str("\n\n");
+        msg.push_str(l);
+    }
+    if !suspects.is_empty() {
+        msg.push_str(&format!(
+            "\n\nВероятная причина — мод: {}",
+            suspects.join(", ")
+        ));
+    }
+    msg.push_str(&format!("\n\nОтчёт о сбое: {}", report.path.display()));
+    msg
 }
 
 /// Exact equivalent of Java's `UUID.nameUUIDFromBytes(input.getBytes(UTF_8)).toString().replace("-", "")`.
@@ -2435,6 +3254,149 @@ fn md5_compute(data: &[u8]) -> [u8; 16] {
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn native_classifier_selects_jvm_architecture() {
+        let lib = |classifier: &str| format!("org.lwjgl:lwjgl:3.3.3:{classifier}");
+        assert!(native_classifier_matches(
+            &lib("natives-macos-arm64"),
+            "osx",
+            "aarch64"
+        ));
+        assert!(!native_classifier_matches(
+            &lib("natives-macos"),
+            "osx",
+            "aarch64"
+        ));
+        assert!(native_classifier_matches(
+            &lib("natives-macos-patch"),
+            "osx",
+            "amd64"
+        ));
+        assert!(!native_classifier_matches(
+            &lib("natives-macos-patch"),
+            "osx",
+            "aarch64"
+        ));
+        assert!(native_classifier_matches(
+            &lib("natives-windows-x86"),
+            "windows",
+            "x86"
+        ));
+        assert!(!native_classifier_matches(
+            &lib("natives-windows"),
+            "windows",
+            "x86"
+        ));
+        assert!(!native_classifier_matches(
+            &lib("natives-linux"),
+            "linux",
+            "aarch64"
+        ));
+        assert!(native_classifier_matches(
+            "org.lwjgl:lwjgl:3.3.3",
+            "linux",
+            "amd64"
+        ));
+    }
+
+    #[test]
+    fn java_architecture_uses_vm_property() {
+        assert_eq!(
+            parse_java_architecture("    os.arch = x86_64\n"),
+            Some("amd64".into())
+        );
+        assert_eq!(
+            parse_java_architecture("    os.arch = arm64\n"),
+            Some("aarch64".into())
+        );
+        assert_eq!(
+            parse_java_architecture("    os.arch = i386\n"),
+            Some("x86".into())
+        );
+        assert_eq!(parse_java_architecture("os.name = Mac OS X"), None);
+    }
+
+    #[test]
+    fn damaged_managed_jar_can_be_repaired_without_accepting_other_mods() {
+        let dir = std::env::temp_dir().join(format!("collective-repair-{}", unique_stamp()));
+        fs::create_dir(&dir).unwrap();
+        let _cleanup = RemoveDir(dir.clone());
+        let name = "fabric-api.jar";
+        let path = dir.join(name);
+
+        fs::write(&path, b"incomplete JAR").unwrap();
+        assert!(!managed_mod_conflicts(
+            &path,
+            name,
+            name,
+            fabric_mod_id(&path).as_deref()
+        ));
+
+        let mut jar = zip::ZipWriter::new(File::create(&path).unwrap());
+        jar.start_file("fabric.mod.json", SimpleFileOptions::default())
+            .unwrap();
+        jar.write_all(br#"{"id":"other-mod"}"#).unwrap();
+        jar.finish().unwrap();
+        assert!(managed_mod_conflicts(
+            &path,
+            name,
+            name,
+            fabric_mod_id(&path).as_deref()
+        ));
+    }
+
+    #[test]
+    fn cds_skips_unusable_archive_paths() {
+        let dir = std::env::temp_dir().join(format!("collective-cds-{}", unique_stamp()));
+        fs::create_dir(&dir).unwrap();
+        let _cleanup = RemoveDir(dir.clone());
+        let parent = dir.join(".collective-cds");
+        let archive = parent.join("runtime.jsa");
+
+        fs::write(&parent, b"blocked").unwrap();
+        assert!(!cds_archive_is_writable(&archive));
+        fs::remove_file(&parent).unwrap();
+        assert!(cds_archive_is_writable(&archive));
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+
+        fs::create_dir(&archive).unwrap();
+        assert!(!cds_archive_is_writable(&archive));
+    }
+
+    #[test]
+    fn crash_reports_belong_to_the_current_process() {
+        let dir = std::env::temp_dir().join(format!("collective-crash-{}", unique_stamp()));
+        let reports = dir.join("crash-reports");
+        fs::create_dir_all(&reports).unwrap();
+        let _cleanup = RemoveDir(dir.clone());
+        let log = dir.join("current.log");
+        let since = SystemTime::now() - Duration::from_secs(5);
+        let old = dir.join("hs_err_pid1234.log");
+        File::create(&old)
+            .unwrap()
+            .set_modified(since - Duration::from_secs(5))
+            .unwrap();
+        fs::write(dir.join("hs_err_pid5678.log"), "another JVM").unwrap();
+        fs::write(reports.join("crash-other.txt"), "another run").unwrap();
+        fs::write(&log, "Current failure without a crash report").unwrap();
+        assert!(find_crash_report(&dir, &log, 1234, since).is_none());
+        assert!(find_crash_report(&dir, &log, 5678, since).unwrap().native);
+
+        let report = reports.join("crash-this run.txt");
+        fs::write(&report, "this run").unwrap();
+        fs::write(
+            &log,
+            format!(
+                "#@!@# Game crashed! Crash report saved to: #@!@# {}",
+                report.display()
+            ),
+        )
+        .unwrap();
+        let found = find_crash_report(&dir, &log, 1234, since).unwrap();
+        assert!(!found.native);
+        assert_eq!(found.path, dunce::canonicalize(report).unwrap());
+    }
 
     #[test]
     fn client_release_activation_without_remote_checksum_and_rollback() {
@@ -2531,10 +3493,10 @@ mod tests {
             .map(|i| PathBuf::from(format!("{i:020}.log")))
             .collect();
         let pruned = logs_to_prune(names, 20);
-        // 25 existing + 1 new -> delete the 6 oldest.
-        assert_eq!(pruned.len(), 6);
+        // 25 including the new file -> delete the 5 oldest.
+        assert_eq!(pruned.len(), 5);
         assert_eq!(pruned[0], PathBuf::from(format!("{:020}.log", 0)));
-        assert_eq!(pruned[5], PathBuf::from(format!("{:020}.log", 5)));
+        assert_eq!(pruned[4], PathBuf::from(format!("{:020}.log", 4)));
         assert!(logs_to_prune(vec![PathBuf::from("a.log")], 20).is_empty());
         assert!(logs_to_prune(Vec::new(), 20).is_empty());
 
@@ -2544,6 +3506,7 @@ mod tests {
         fs::create_dir_all(&logs).unwrap();
         for _ in 0..22 {
             fs::write(new_game_log(&dir), "x").unwrap();
+            prune_game_logs(&logs);
         }
         fs::write(logs.join("notes.txt"), "keep").unwrap();
         let next = new_game_log(&dir);
@@ -2552,7 +3515,7 @@ mod tests {
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|ext| ext == "log"))
             .count();
-        assert_eq!(count, MAX_GAME_LOGS - 1);
+        assert_eq!(count, MAX_GAME_LOGS);
         assert!(logs.join("notes.txt").is_file());
         fs::write(&next, "new").unwrap();
         assert_eq!(latest_game_log(&dir), next);
@@ -2601,7 +3564,7 @@ mod tests {
 
     #[test]
     fn legacy_client_update_decision() {
-        assert!(!legacy_update_needed(Some("v2"), "v2", Some(false)));
+        assert!(legacy_update_needed(Some("v2"), "v2", Some(false)));
         assert!(!legacy_update_needed(None, "v2", Some(true)));
         assert!(legacy_update_needed(None, "v2", Some(false)));
         assert!(legacy_update_needed(Some("v1"), "v2", None));
@@ -2705,11 +3668,147 @@ mod tests {
         assert!(!bad.exists());
     }
 
+    #[test]
+    fn cancellation_keeps_completed_files_and_cleans_partial_downloads() {
+        use std::{net::TcpListener, sync::mpsc};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for resp in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
+            ] {
+                let (mut client, _) = listener.accept().unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let _ = client.read(&mut [0; 4096]).unwrap();
+                client.write_all(resp.as_bytes()).unwrap();
+                if resp.ends_with("partial") {
+                    let _ = stopped.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("collective-cancel-{}", unique_stamp()));
+        fs::create_dir(&dir).unwrap();
+        let _cleanup = RemoveDir(dir.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let preparation = Preparation::new();
+        let options = LaunchOptions {
+            offline: false,
+            repair: false,
+            preparation: &preparation,
+            transfer: &|_| {},
+            java_detected: &|_| {},
+        };
+        let downloads = GameDownloads {
+            options: &options,
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            changes: std::sync::Mutex::new(Vec::new()),
+        };
+        let first = dir.join("done.dat");
+        let partial = dir.join("partial.dat");
+        let jobs = vec![
+            GameDownload::new(
+                format!("http://{addr}/done"),
+                first.clone(),
+                "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+                "",
+                Some(5),
+            ),
+            GameDownload::new(
+                format!("http://{addr}/partial"),
+                partial.clone(),
+                "",
+                "",
+                Some(100),
+            ),
+        ];
+        let http = build_http().unwrap();
+        let result = rt.block_on(async {
+            let cancel = async {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    let partial_started = fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+                        entry.file_name().to_string_lossy().ends_with(".part")
+                            && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+                    });
+                    if first.is_file() && partial_started {
+                        assert!(preparation.cancel());
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                preparation.cancel();
+                panic!("partial download did not start");
+            };
+            futures::future::join(downloads.batch(&http, "Test", jobs, 1, &mut |_| {}), cancel)
+                .await
+                .0
+        });
+        let _ = stop.send(());
+        server.join().unwrap();
+        assert_eq!(result, Err(crate::preparation::CANCELLED.into()));
+        assert_eq!(fs::read(first).unwrap(), b"hello");
+        assert!(!partial.exists());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
     struct RemoveDir(PathBuf);
 
     impl Drop for RemoveDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn damaged_active_client_needs_update() {
+        let cache = std::env::temp_dir().join(unique_stamp());
+        fs::create_dir_all(&cache).unwrap();
+        let sha = "a".repeat(64);
+        let mc = "1.21.11";
+        let active = ClientVersion {
+            tag: "v1".into(),
+            sha256: sha.clone(),
+        };
+        fs::write(active.path(&cache).unwrap(), b"broken").unwrap();
+        assert!(active.validated_path(&cache, mc).is_none());
+        ClientCache {
+            active: Some(active),
+            previous: None,
+        }
+        .save(&client_cache_path(&cache, mc))
+        .unwrap();
+        let result = client_update_needed(
+            &cache,
+            mc,
+            &ReleaseClientAsset {
+                tag: "v1".into(),
+                sha256: sha,
+                name: String::new(),
+                url: String::new(),
+            },
+        );
+        fs::remove_dir_all(cache).unwrap();
+        assert!(result, "broken file counted as current");
+    }
+    #[test]
+    fn reserving_log_path_keeps_history() {
+        let root = std::env::temp_dir().join(unique_stamp());
+        let logs = root.join("launcher-logs");
+        fs::create_dir_all(&logs).unwrap();
+        for i in 0..20 {
+            fs::write(logs.join(format!("{i}.log")), b"log").unwrap();
+        }
+        let _unused = new_game_log(&root);
+        let count = fs::read_dir(logs).unwrap().count();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(count, 20);
     }
 }
