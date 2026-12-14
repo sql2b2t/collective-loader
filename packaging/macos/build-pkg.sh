@@ -39,7 +39,7 @@ if [[ "$user" == root || "$user" == loginwindow ]]; then exit 0; fi
 user_home=$(dscl . -read "/Users/$user" NFSHomeDirectory | cut -d ' ' -f 2-)
 desktop="$user_home/Desktop"
 if [[ -d "$desktop" && ! -e "$desktop/Collective Loader.app" && ! -L "$desktop/Collective Loader.app" ]]; then
-  sudo -u "$user" ln -s "/Applications/Collective Loader.app" "$desktop/Collective Loader.app"
+  sudo -u "$user" ln -s "/Applications/Collective Loader.app" "$desktop/Collective Loader.app" || echo "Desktop shortcut unavailable" >&2
 fi
 SCRIPT
 chmod +x build/shortcut-scripts/postinstall
@@ -52,9 +52,19 @@ cat > build/distribution.xml <<'DIST'
   <domains enable_localSystem="true"/>
   <choices-outline><line choice="app"/><line choice="shortcut"/></choices-outline>
   <choice id="app" title="Collective Loader" enabled="false"><pkg-ref id="com.collectiveloader.launcher"/></choice>
-  <choice id="shortcut" title="Ярлык на рабочем столе" selected="true"><pkg-ref id="com.collectiveloader.desktop-shortcut"/></choice>
+  <choice id="shortcut" title="Ярлык на рабочем столе" start_selected="true"><pkg-ref id="com.collectiveloader.desktop-shortcut"/></choice>
   <pkg-ref id="com.collectiveloader.launcher">app.pkg</pkg-ref>
   <pkg-ref id="com.collectiveloader.desktop-shortcut">shortcut.pkg</pkg-ref>
 </installer-gui-script>
 DIST
 productbuild --distribution build/distribution.xml --package-path build "build/Collective-${platform}.pkg"
+
+pkg="build/Collective-${platform}.pkg"
+installer -pkg "$pkg" -target / -showChoiceChangesXML > build/choices.plist
+python3 - <<'CHECK'
+import plistlib
+with open("build/choices.plist", "rb") as f:
+    choices = plistlib.load(f)
+assert any(c["choiceIdentifier"] == "shortcut" and c["choiceAttribute"] == "selected"
+           and c["attributeSetting"] == 1 for c in choices), choices
+CHECK

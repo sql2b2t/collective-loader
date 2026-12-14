@@ -88,7 +88,12 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /DVERSION=$version packaging/windows/installer.nsi
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
+          if (!(Test-Path $compiler)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $compiler /NOCD /INPUTCHARSET UTF8 "/DVERSION=$version" packaging/windows/installer.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installer = Start-Process -FilePath "$PWD/build/Collective-Windows-x64-Setup.exe" -ArgumentList '/S' -Wait -PassThru
           if ($installer.ExitCode -ne 0) { exit $installer.ExitCode }
@@ -134,7 +139,7 @@ jobs:
           name: Collective-${{ matrix.platform }}
           path: |
             build/*.exe
-            build/*.pkg
+            build/Collective-*.pkg
             build/*.zip
             build/*.tar.gz
             build/*.deb
