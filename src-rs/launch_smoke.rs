@@ -97,7 +97,7 @@ public class SmokeGame {
     run_tool(
         Command::new(executable("jar"))
             .args(["--create", "--file"])
-            .arg(&game_jar)
+            .arg(game_jar.strip_prefix(&scratch.0).unwrap())
             .arg("SmokeGame.class"),
     );
     let index = root.join("assets/indexes/smoke.json");

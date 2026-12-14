@@ -2027,6 +2027,33 @@ fn java_visible_path(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+// Some Windows JDKs convert command-line arguments through the system code
+// page. Drop a shared Unicode prefix when the relative path is ASCII.
+fn relative_java_path(game: &Path, target: &Path) -> PathBuf {
+    if !target.to_string_lossy().is_ascii() && game.is_absolute() && target.is_absolute() {
+        for (levels, ancestor) in game.ancestors().enumerate() {
+            if let Ok(rest) = target.strip_prefix(ancestor) {
+                if rest.to_string_lossy().is_ascii() {
+                    let mut path = PathBuf::new();
+                    for _ in 0..levels {
+                        path.push("..");
+                    }
+                    if !rest.as_os_str().is_empty() {
+                        path.push(rest);
+                    }
+                    return if path.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        path
+                    };
+                }
+                break;
+            }
+        }
+    }
+    target.to_path_buf()
+}
+
 /// Files shared by all profiles of an install root (libraries, assets, version JARs/metadata).
 struct SharedGameFiles {
     version: Value,
@@ -2644,17 +2671,26 @@ where
         let computed_uuid = java_name_uuid(&format!("OfflinePlayer:{user}"));
 
         let sep = if cfg!(windows) { ";" } else { ":" };
+        let abs_game = java_visible_path(&game_dir);
+        let launch_path = |path: &Path| {
+            let path = java_visible_path(path);
+            if cfg!(windows) {
+                relative_java_path(&abs_game, &path)
+            } else {
+                path
+            }
+        };
         let cp_joined = cp_order
             .iter()
             .filter_map(|k| cp_map.get(k))
-            .map(|p| java_visible_path(p).to_string_lossy().to_string())
+            .map(|p| launch_path(p).to_string_lossy().to_string())
             .collect::<Vec<_>>()
             .join(sep);
 
-        let abs_game = java_visible_path(&game_dir);
-        let abs_assets = java_visible_path(&assets_dir);
-        let abs_natives = java_visible_path(&natives_dir);
-        let abs_libs = java_visible_path(&libs_dir);
+        let abs_assets = launch_path(&assets_dir);
+        let abs_natives = launch_path(&natives_dir);
+        let abs_libs = launch_path(&libs_dir);
+        let abs_game = launch_path(&game_dir);
 
         let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
         replacements.insert("auth_player_name", user.to_string());
@@ -2801,7 +2837,7 @@ where
                 file.write_all(arg_content.as_bytes())
                     .map_err(|e| format!("Ошибка записи аргументов: {e}"))?;
                 drop(file);
-                child_cmd.arg(format!("@{}", java_visible_path(&arg_file).display()));
+                child_cmd.arg(format!("@{}", launch_path(&arg_file).display()));
                 Some(guard)
             }
         };
@@ -3298,6 +3334,19 @@ mod tests {
             "linux",
             "amd64"
         ));
+    }
+
+    #[test]
+    fn java_paths_preserve_unicode_working_directory() {
+        let root = std::env::temp_dir().join("Мои игры");
+        let game = root.join("profile");
+        assert_eq!(relative_java_path(&game, &game), Path::new("."));
+        assert_eq!(
+            relative_java_path(&game, &root.join("libs/a.jar")),
+            Path::new("../libs/a.jar")
+        );
+        let other = root.join("мод.jar");
+        assert_eq!(relative_java_path(&game, &other), other);
     }
 
     #[test]
