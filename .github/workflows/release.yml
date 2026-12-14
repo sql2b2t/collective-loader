@@ -53,6 +53,7 @@ jobs:
       - name: Test and build
         shell: bash
         run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then export LC_ALL=C.UTF-8; fi
           cargo test --locked
           cargo test --locked launch_smoke::offline_launch_smoke -- --ignored
           cargo build --release --locked
@@ -91,7 +92,7 @@ jobs:
           arch=$(dpkg --print-architecture)
           ver="${GITHUB_REF_NAME#v}"
           # workflow_dispatch or a non-vX tag: take the version from Cargo.toml instead of a stale literal
-          if [[ -z "$ver" || "$ver" == "$GITHUB_REF_NAME" ]]; then
+          if [[ "$GITHUB_REF" != refs/tags/v* || -z "$ver" ]]; then
             ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           fi
           mkdir -p build/root/opt/collective-loader build/root/usr/bin build/root/usr/share/applications build/root/usr/share/icons/hicolor/256x256/apps

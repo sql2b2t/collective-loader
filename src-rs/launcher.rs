@@ -3736,7 +3736,10 @@ mod tests {
                 while Instant::now() < deadline {
                     let partial_started = fs::read_dir(&dir).unwrap().flatten().any(|entry| {
                         entry.file_name().to_string_lossy().ends_with(".part")
-                            && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+                            // Windows directory listings may cache the size until close.
+                            && File::open(entry.path())
+                                .and_then(|file| file.metadata())
+                                .is_ok_and(|meta| meta.len() > 0)
                     });
                     if first.is_file() && partial_started {
                         assert!(preparation.cancel());
