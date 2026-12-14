@@ -15,11 +15,17 @@ RequestExecutionLevel user
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\collective-launcher.exe"
+!define MUI_FINISHPAGE_SHOWREADME ""
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "Создать ярлык на рабочем столе"
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
 !insertmacro MUI_LANGUAGE "English"
+Function CreateDesktopShortcut
+  CreateShortcut "$DESKTOP\Collective Loader.lnk" "$INSTDIR\collective-launcher.exe"
+FunctionEnd
 Section "Install"
   SetOutPath "$INSTDIR"
   File "target\release\collective-launcher.exe"
@@ -40,6 +46,7 @@ Section "Uninstall"
   Delete "$INSTDIR\README.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
+  Delete "$DESKTOP\Collective Loader.lnk"
   Delete "$SMPROGRAMS\Collective Loader\Collective Loader.lnk"
   Delete "$SMPROGRAMS\Collective Loader\Удалить.lnk"
   RMDir "$SMPROGRAMS\Collective Loader"

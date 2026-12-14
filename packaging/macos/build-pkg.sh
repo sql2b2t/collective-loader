@@ -29,5 +29,29 @@ PLIST
 plutil -lint "$app/Contents/Info.plist"
 "$app/Contents/MacOS/collective-launcher" --self-test
 "$app/Contents/MacOS/collective-launcher" --gui-smoke-test
-pkgbuild --root build/root --identifier com.collectiveloader.launcher --version "$version" --install-location / "build/Collective-${platform}.pkg"
-pkgutil --check-signature "build/Collective-${platform}.pkg" || true
+pkgbuild --root build/root --identifier com.collectiveloader.launcher --version "$version" --install-location / build/app.pkg
+mkdir -p build/shortcut-scripts build/empty
+cat > build/shortcut-scripts/postinstall <<'SCRIPT'
+#!/bin/bash
+set -eu
+user=$(stat -f %Su /dev/console)
+if [[ "$user" == root || "$user" == loginwindow ]]; then exit 0; fi
+uid=$(id -u "$user")
+launchctl asuser "$uid" sudo -u "$user" osascript -e 'tell application "Finder" to make new alias file at desktop to POSIX file "/Applications/Collective Loader.app"' || exit 1
+SCRIPT
+chmod +x build/shortcut-scripts/postinstall
+pkgbuild --root build/empty --scripts build/shortcut-scripts --identifier com.collectiveloader.desktop-shortcut --version "$version" build/shortcut.pkg
+cat > build/distribution.xml <<'DIST'
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+  <title>Collective Loader</title>
+  <options customize="always" require-scripts="true"/>
+  <domains enable_localSystem="true"/>
+  <choices-outline><line choice="app"/><line choice="shortcut"/></choices-outline>
+  <choice id="app" title="Collective Loader" enabled="false"><pkg-ref id="com.collectiveloader.launcher"/></choice>
+  <choice id="shortcut" title="Ярлык на рабочем столе" selected="true"><pkg-ref id="com.collectiveloader.desktop-shortcut"/></choice>
+  <pkg-ref id="com.collectiveloader.launcher">app.pkg</pkg-ref>
+  <pkg-ref id="com.collectiveloader.desktop-shortcut">shortcut.pkg</pkg-ref>
+</installer-gui-script>
+DIST
+productbuild --distribution build/distribution.xml --package-path build "build/Collective-${platform}.pkg"
