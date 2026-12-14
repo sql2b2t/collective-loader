@@ -10,6 +10,7 @@ on:
       - '.github/**'
       - 'start.*'
       - 'ui/**'
+      - 'packaging/**'
 permissions:
   contents: read
 jobs:
@@ -82,6 +83,23 @@ jobs:
             chmod +x build/Collective/collective-launcher build/Collective/start.sh build/Collective/start.command
             tar -czf build/Collective-${{ matrix.platform }}.tar.gz -C build Collective
           fi
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /DVERSION=$version packaging/windows/installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = Start-Process -FilePath "$PWD/build/Collective-Windows-x64-Setup.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { exit $installer.ExitCode }
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs/Collective Loader/collective-launcher.exe'
+          if (!(Test-Path $installed)) { throw 'Installed executable missing' }
+          $check = Start-Process -FilePath $installed -ArgumentList '--self-test' -Wait -PassThru
+          if ($check.ExitCode -ne 0) { exit $check.ExitCode }
+      - name: Build macOS installer
+        if: runner.os == 'macOS'
+        timeout-minutes: 3
+        run: bash packaging/macos/build-pkg.sh '${{ matrix.platform }}'
       - name: Linux distribution packages
         if: runner.os == 'Linux'
         shell: bash
@@ -115,6 +133,8 @@ jobs:
         with:
           name: Collective-${{ matrix.platform }}
           path: |
+            build/*.exe
+            build/*.pkg
             build/*.zip
             build/*.tar.gz
             build/*.deb
@@ -170,7 +190,8 @@ jobs:
         run: |
           set -euo pipefail
           files=(packages/Collective-Linux-{x64,arm64}.{tar.gz,deb,rpm}
-                 packages/Collective-macOS-{x64,arm64}.tar.gz
+                 packages/Collective-macOS-{x64,arm64}.{tar.gz,pkg}
+                 packages/Collective-Windows-x64-Setup.exe
                  packages/Collective-Alpine-x64.tar.gz
                  packages/Collective-Windows-x64.zip)
           for file in "${files[@]}"; do

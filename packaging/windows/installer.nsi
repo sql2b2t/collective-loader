@@ -1,0 +1,48 @@
+Unicode true
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "FileFunc.nsh"
+!ifndef VERSION
+!error "VERSION is required"
+!endif
+Name "Collective Loader"
+OutFile "build\Collective-Windows-x64-Setup.exe"
+InstallDir "$LOCALAPPDATA\Programs\Collective Loader"
+InstallDirRegKey HKCU "Software\CollectiveLoader" "InstallDir"
+RequestExecutionLevel user
+!define MUI_ABORTWARNING
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\collective-launcher.exe"
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "Russian"
+!insertmacro MUI_LANGUAGE "English"
+Section "Install"
+  SetOutPath "$INSTDIR"
+  File "target\release\collective-launcher.exe"
+  File "README.txt"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  CreateDirectory "$SMPROGRAMS\Collective Loader"
+  CreateShortcut "$SMPROGRAMS\Collective Loader\Collective Loader.lnk" "$INSTDIR\collective-launcher.exe"
+  CreateShortcut "$SMPROGRAMS\Collective Loader\Удалить.lnk" "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKCU "Software\CollectiveLoader" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CollectiveLoader" "DisplayName" "Collective Loader"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CollectiveLoader" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CollectiveLoader" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CollectiveLoader" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CollectiveLoader" "NoRepair" 1
+SectionEnd
+Section "Uninstall"
+  Delete "$INSTDIR\collective-launcher.exe"
+  Delete "$INSTDIR\README.txt"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  Delete "$SMPROGRAMS\Collective Loader\Collective Loader.lnk"
+  Delete "$SMPROGRAMS\Collective Loader\Удалить.lnk"
+  RMDir "$SMPROGRAMS\Collective Loader"
+  DeleteRegKey HKCU "Software\CollectiveLoader"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CollectiveLoader"
+SectionEnd

@@ -1,10 +1,10 @@
 collective loader — лоадер чит-клиента collective client
 
-Запуск: Linux — ./start.sh (или ./collective-launcher); macOS — ./start.command; Windows — start.bat (или collective-launcher.exe).
+Запуск: Windows — установи Collective-Windows-x64-Setup.exe и открой Collective Loader из меню «Пуск». macOS — выбери установщик .pkg для своего процессора и открой Collective Loader в «Программах». Linux — ./start.sh. Портативные архивы также доступны.
 Лоадер является нативным приложением и не требует установленной Java или JVM для собственного окна. На Linux используется OpenGL + Wayland/X11, на Windows — OpenGL, на macOS — OpenGL.
 
 Совместимость и проверка запуска
-- Windows x64 — распакуй ZIP целиком и запусти start.bat. На macOS выбери архив arm64 для Apple Silicon или x64 для Intel, затем открой start.command.
+- Windows x64 — установщик работает без прав администратора, удаление доступно в настройках Windows. На macOS выбери arm64 для Apple Silicon или x64 для Intel. Установщик macOS не подписан и не заверен Apple, поэтому Gatekeeper может заблокировать его.
 - Linux — архивы Linux-x64 и Linux-arm64 в CI собираются на Ubuntu 22.04 с glibc 2.35. Локальная сборка может потребовать более новую glibc. Для Alpine x64 предусмотрена отдельная экспериментальная сборка с musl. Для более старых систем можно собрать из исходников через cargo build --locked --release.
 - Для графического окна на Linux нужны драйвер OpenGL, GLX или EGL, libxkbcommon и библиотеки выбранной сессии X11 или Wayland. Для открытия папок установи xdg-utils и файловый менеджер. В минимальных окружениях для выбора файлов нужен работающий xdg-desktop-portal с подходящим модулем.
 - Если окно не открывается, попробуй ./start.sh --safe-mode, ./start.command --safe-mode или start.bat --safe-mode. Этот режим использует системную рамку и отключает фоновый шейдер. Он всё ещё требует OpenGL. На Linux с Mesa можно проверить программную отрисовку командой LIBGL_ALWAYS_SOFTWARE=1 ./start.sh --gui-smoke-test.
