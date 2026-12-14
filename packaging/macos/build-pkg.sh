@@ -36,8 +36,11 @@ cat > build/shortcut-scripts/postinstall <<'SCRIPT'
 set -eu
 user=$(stat -f %Su /dev/console)
 if [[ "$user" == root || "$user" == loginwindow ]]; then exit 0; fi
-uid=$(id -u "$user")
-launchctl asuser "$uid" sudo -u "$user" osascript -e 'tell application "Finder" to make new alias file at desktop to POSIX file "/Applications/Collective Loader.app"' || exit 1
+user_home=$(dscl . -read "/Users/$user" NFSHomeDirectory | cut -d ' ' -f 2-)
+desktop="$user_home/Desktop"
+if [[ -d "$desktop" && ! -e "$desktop/Collective Loader.app" && ! -L "$desktop/Collective Loader.app" ]]; then
+  sudo -u "$user" ln -s "/Applications/Collective Loader.app" "$desktop/Collective Loader.app"
+fi
 SCRIPT
 chmod +x build/shortcut-scripts/postinstall
 pkgbuild --root build/empty --scripts build/shortcut-scripts --identifier com.collectiveloader.desktop-shortcut --version "$version" build/shortcut.pkg
