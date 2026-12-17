@@ -1801,20 +1801,25 @@ pub fn list_installed_content(
     kind: ContentKind,
 ) -> Result<Vec<InstalledMod>, String> {
     let dir = root.join(mc).join(kind.folder_name());
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
     let mut mods = Vec::new();
-    let entries =
-        fs::read_dir(&dir).map_err(|e| format!("Не удалось прочитать {}: {e}", dir.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
+    let fail = |e: std::io::Error| format!("Не удалось прочитать {}: {e}", dir.display());
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(&dir)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(mods)
         }
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
+        Err(e) => return Err(fail(e)),
+    };
+    for entry in entries {
+        let path = entry.map_err(fail)?.path();
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("Нечитаемое имя файла: {}", path.display()))?;
         let lower = fname.to_lowercase();
         let ext = if kind == ContentKind::Mod {
             ".jar"
@@ -1833,6 +1838,11 @@ pub fn list_installed_content(
         } else {
             continue;
         };
+        let metadata = fs::metadata(&path)
+            .map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?;
+        if !metadata.is_file() {
+            continue;
+        }
         if kind == ContentKind::Mod {
             let (mod_id, meta_name, version, icon_entry) = read_fabric_meta(&path);
             let base = enabled_filename(fname, enabled);
@@ -1844,7 +1854,7 @@ pub fn list_installed_content(
                 meta_name
             };
             mods.push(InstalledMod {
-                bytes: entry.metadata().map_or(0, |m| m.len()),
+                bytes: metadata.len(),
                 filename: fname.to_string(),
                 path,
                 name: display_name,
@@ -1858,7 +1868,7 @@ pub fn list_installed_content(
             let display_name = strip_ext_ci(base, ext).to_string();
             let icon_entry = pack_has_icon(&path);
             mods.push(InstalledMod {
-                bytes: entry.metadata().map_or(0, |m| m.len()),
+                bytes: metadata.len(),
                 filename: fname.to_string(),
                 path,
                 name: display_name,

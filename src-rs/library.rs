@@ -186,7 +186,7 @@ pub fn toggle_group(root: &Path, mc: &str, items: &[InstalledMod]) -> Result<Str
         }
         // Unlike rename on Unix, a hard link cannot replace a concurrent destination.
         fn move_new(src: &Path, dst: &Path) -> std::io::Result<()> {
-            fs::hard_link(src, dst)?;
+            publish_import(src, dst, |a, b| fs::hard_link(a, b))?;
             if let Err(e) = fs::remove_file(src) {
                 fs::remove_file(dst)?;
                 return Err(e);

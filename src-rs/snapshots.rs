@@ -52,7 +52,7 @@ fn validate(record: &Record) -> Result<(), String> {
         if !safe_name(&f.name)
             || f.hash.len() != 128
             || !f.hash.bytes().all(|c| c.is_ascii_hexdigit())
-            || !names.insert(f.name.to_lowercase())
+            || !names.insert(&f.name)
         {
             return Err(err("повреждён список файлов"));
         }
@@ -330,11 +330,12 @@ pub fn apply(root: &Path, mc: &str, id: &str) -> Result<(), String> {
         fs::create_dir_all(staging.join("old")).map_err(err)?;
         fs::create_dir_all(staging.join("new")).map_err(err)?;
         for f in &target.files {
-            fs::copy(
-                dir.join("blobs").join(&f.hash),
-                staging.join("new").join(&f.name),
-            )
-            .map_err(err)?;
+            // Let the destination filesystem decide whether two names are distinct.
+            let mut out = fs::File::create_new(staging.join("new").join(&f.name))
+                .map_err(|e| err(format!("Не удалось создать {}: {e}", f.name)))?;
+            let mut input = fs::File::open(dir.join("blobs").join(&f.hash)).map_err(err)?;
+            std::io::copy(&mut input, &mut out).map_err(err)?;
+            out.sync_all().map_err(err)?;
         }
         let files = capture_files(root, mc, "Перед восстановлением")?;
         let original = Record {
@@ -600,6 +601,34 @@ mod tests {
         recover_locked(&root, mc).unwrap();
         assert_eq!(fs::read(mods.join("old.jar")).unwrap(), b"old");
         assert!(!mods.join("new.jar").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_mod_directory_cannot_be_snapshotted_as_empty() {
+        let root = std::env::temp_dir().join(unique_stamp());
+        fs::create_dir_all(root.join("test")).unwrap();
+        fs::write(root.join("test/mods"), b"file").unwrap();
+        assert!(with_install_lock(&root, || capture_locked(&root, "test", "test")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn distinct_case_mods_can_be_removed_and_restored() {
+        let root = std::env::temp_dir().join(unique_stamp());
+        let mc = "1.21.11";
+        let mods = root.join(mc).join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(mods.join("Test.jar"), b"one").unwrap();
+        fs::write(mods.join("test.jar"), b"two").unwrap();
+        let items = list_installed_content(&root, mc, ContentKind::Mod).unwrap();
+        if items.len() == 2 {
+            crate::modrinth::delete_installed_mod_with_shared(&root, &root, &items[0]).unwrap();
+            assert!(!items[0].path.exists());
+            let point = list(&root, mc).unwrap().remove(0);
+            apply(&root, mc, &point.id).unwrap();
+            assert_eq!(fs::read(mods.join("Test.jar")).unwrap(), b"one");
+            assert_eq!(fs::read(mods.join("test.jar")).unwrap(), b"two");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }
