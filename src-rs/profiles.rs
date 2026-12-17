@@ -136,6 +136,21 @@ fn valid_game_path(rel: &str, include_worlds: bool) -> bool {
     }
 }
 
+fn transfer_root(source: &ProfileSource<'_>) -> Result<PathBuf, String> {
+    let src = profile_root(source.root, source.mc, source.name);
+    if !src.is_dir()
+        || (!source.name.is_empty()
+            && !list_profiles(source.root, source.mc)
+                .iter()
+                .any(|n| n == source.name))
+    {
+        return Err(error(
+            "Исходный профиль недоступен. Обнови список профилей.",
+        ));
+    }
+    Ok(src)
+}
+
 fn visit_game_files(
     game: &Path,
     include_worlds: bool,
@@ -149,9 +164,17 @@ fn visit_game_files(
     ) -> Result<(), String> {
         let info = match fs::symlink_metadata(path) {
             Ok(info) => info,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !rel.contains('/') => {
+                return Ok(())
+            }
             Err(err) => return Err(error(err)),
         };
+        if info.is_symlink() {
+            return Err(error(format!(
+                "Невозможно перенести символическую ссылку: {}",
+                path.display()
+            )));
+        }
         if info.is_dir() {
             if rel == "options.txt" || rel.starts_with("mods/") {
                 return Ok(());
@@ -255,9 +278,10 @@ pub fn clone_profile(
     jvm_args: &str,
     custom_java: Option<&str>,
 ) -> Result<(), String> {
+    let src = transfer_root(source)?;
     let stage = scratch(&profiles_dir(source.root, source.mc))?;
-    let src = profile_root(source.root, source.mc, source.name);
     with_install_lock(&src, || {
+        transfer_root(source)?;
         RunningGameGuard::ensure_not_running(&src, source.mc)?;
         visit_game_files(
             &src.join(source.mc),
@@ -294,7 +318,7 @@ pub fn clone_profile(
 
 pub fn export_profile(source: &ProfileSource<'_>, output: &Path) -> Result<(), String> {
     let parent = output.parent().ok_or("Некорректный путь архива")?;
-    let src = profile_root(source.root, source.mc, source.name);
+    let src = transfer_root(source)?;
     if let Ok(game) = dunce::canonicalize(src.join(source.mc)) {
         if dunce::canonicalize(parent).is_ok_and(|parent| parent.starts_with(game)) {
             return Err("Сохрани архив за пределами папки игры".into());
@@ -303,6 +327,7 @@ pub fn export_profile(source: &ProfileSource<'_>, output: &Path) -> Result<(), S
     let stage = scratch(parent)?;
     let zip_path = stage.0.join("profile.zip");
     with_install_lock(&src, || {
+        transfer_root(source)?;
         RunningGameGuard::ensure_not_running(&src, source.mc)?;
         let mut zip = ZipWriter::new(File::create(&zip_path).map_err(error)?);
         zip.start_file(MANIFEST, SimpleFileOptions::default())
@@ -329,11 +354,22 @@ pub fn export_profile(source: &ProfileSource<'_>, output: &Path) -> Result<(), S
                     .compression_method(zip::CompressionMethod::Deflated)
                     .large_file(size >= u32::MAX as u64);
                 zip.start_file(rel, options).map_err(error)?;
-                io::copy(&mut File::open(path).map_err(error)?, &mut zip).map_err(error)?;
+                if io::copy(&mut File::open(path).map_err(error)?, &mut zip).map_err(error)? != size
+                {
+                    return Err(error(format!("Файл изменился при экспорте: {rel}")));
+                }
                 Ok(())
             },
         )?;
-        zip.finish().map_err(error)?;
+        zip.finish().map_err(error)?.sync_all().map_err(error)?;
+        let mut check = ZipArchive::new(File::open(&zip_path).map_err(error)?).map_err(error)?;
+        read_manifest(&mut check)?;
+        if check.len() != seen.len() + 1 {
+            return Err(error("Архив неполный"));
+        }
+        for i in 0..check.len() {
+            io::copy(&mut check.by_index(i).map_err(error)?, &mut io::sink()).map_err(error)?;
+        }
         Ok(())
     })?;
     crate::config::replace_file_atomic(&zip_path, output).map_err(error)
@@ -372,6 +408,16 @@ pub fn import_profile(root: &Path, input: &Path, mc: &str, name: &str) -> Result
             continue;
         }
         let rel = file.name();
+        if file.is_dir() && !file.is_symlink() {
+            if let Some(dir) = rel.strip_suffix('/') {
+                let folder = dir.split('/').next().unwrap_or_default();
+                if (folder == "saves" || (GAME_FILES.contains(&folder) && folder != "options.txt"))
+                    && dir.split('/').all(portable_component)
+                {
+                    continue;
+                }
+            }
+        }
         if file.is_symlink() || !valid_game_path(rel, true) || !seen.insert(rel.to_lowercase()) {
             return Err(error(format!("недопустимый путь «{rel}»")));
         }
@@ -798,5 +844,63 @@ mod tests {
         let err = export_profile(&src, &zip).unwrap_err();
         assert!(err.contains("A.txt") && err.contains("a.txt"));
         assert_eq!(fs::read(zip).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn unavailable_source_preserves_backup() {
+        let t = scratch(&std::env::temp_dir()).unwrap();
+        let root = &t.0;
+        let mc = "1.21.11";
+        let output = root.join("backup.zip");
+        let s = ProfileSource {
+            root,
+            mc,
+            name: "Gone",
+            ram_mb: 4096,
+            gc: "G1GC",
+            include_worlds: true,
+            appearance: &Properties::default(),
+        };
+        fs::write(&output, b"OLD").unwrap();
+        assert!(export_profile(&s, &output).is_err());
+        assert!(clone_profile(&s, "Copy", "", None).is_err());
+        assert!(!profile_root(root, mc, s.name).exists());
+        assert_eq!(fs::read(&output).unwrap(), b"OLD");
+        #[cfg(unix)]
+        {
+            let s = ProfileSource { name: "", ..s };
+            fs::create_dir_all(root.join(mc)).unwrap();
+            fs::create_dir_all(root.join("worlds/Test")).unwrap();
+            std::os::unix::fs::symlink(root.join("worlds"), root.join(mc).join("saves")).unwrap();
+            assert!(export_profile(&s, &output).unwrap_err().contains("saves"));
+            assert!(clone_profile(&s, "Copy", "", None).is_err());
+            assert_eq!(fs::read(&output).unwrap(), b"OLD");
+        }
+    }
+    #[test]
+    fn import_directory_entries() {
+        let t = scratch(&std::env::temp_dir()).unwrap();
+        let root = &t.0;
+        let mc = "1.21.11";
+        let output = root.join("backup.zip");
+        let mut z = ZipWriter::new(File::create(&output).unwrap());
+        let opt = SimpleFileOptions::default();
+        z.start_file(MANIFEST, opt).unwrap();
+        z.write_all(br#"{"format":1,"name":"X","minecraft":"1.21.11","ram_mb":4096,"gc":"G1GC"}"#)
+            .unwrap();
+        z.add_directory("config/", opt).unwrap();
+        z.start_file("config/example", opt).unwrap();
+        z.write_all(b"ok").unwrap();
+        z.finish().unwrap();
+        import_profile(root, &output, mc, "Copy").unwrap();
+        assert_eq!(
+            fs::read(
+                profile_root(root, mc, "Copy")
+                    .join(mc)
+                    .join("config/example")
+            )
+            .unwrap(),
+            b"ok"
+        );
     }
 }
