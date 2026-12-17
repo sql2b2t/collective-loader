@@ -2,16 +2,16 @@
 setlocal
 cd /d "%~dp0"
 
-if exist collective-launcher.exe goto installed
-if exist target\release\collective-launcher.exe goto built
-echo collective-launcher.exe not found. Run "cargo build --release" first.
+if exist target\release\collective-loader.exe goto built
+if exist collective-loader.exe goto installed
+echo collective-loader.exe not found. Run "cargo build --release" first.
 pause
 exit /b 1
 
 :installed
-start /wait "" "%~dp0collective-launcher.exe" %*
+start /wait "" "%~dp0collective-loader.exe" %*
 exit /b %errorlevel%
 
 :built
-start /wait "" "%~dp0target\release\collective-launcher.exe" %*
+start /wait "" "%~dp0target\release\collective-loader.exe" %*
 exit /b %errorlevel%

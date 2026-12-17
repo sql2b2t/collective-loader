@@ -154,6 +154,7 @@ public class SmokeGame {
             root: &root,
             resources_root: &root,
             user: "TestPlayer",
+            ely: None,
             java_path: &java,
             client_jar: &client,
             ram_mb: 1024,
@@ -211,6 +212,15 @@ public class SmokeGame {
     fs::remove_file(index).unwrap();
     let (failure, launched, _) = run(false);
     assert!(!launched && failure.unwrap_err().contains("smoke.json"));
+    let history = crate::profiles::PlayHistory::load(&game);
+    assert_eq!(
+        history.launches, 3,
+        "repairs and setup errors are not sessions"
+    );
+    assert_eq!(
+        history.recent.iter().map(|s| s.success).collect::<Vec<_>>(),
+        [false, false, true]
+    );
 }
 
 #[test]

@@ -8,13 +8,13 @@ if errorlevel 1 exit /b 1
 cargo build --release --locked --offline
 if errorlevel 1 exit /b 1
 
-start /wait /b "" target\release\collective-launcher.exe --self-test
+start /wait /b "" target\release\collective-loader.exe --self-test
 if errorlevel 1 exit /b 1
 
-copy /y target\release\collective-launcher.exe collective-launcher.new.exe >nul
+copy /y target\release\collective-loader.exe collective-loader.new.exe >nul
 if errorlevel 1 exit /b 1
 
-move /y collective-launcher.new.exe collective-launcher.exe >nul
+move /y collective-loader.new.exe collective-loader.exe >nul
 if errorlevel 1 exit /b 1
 
-echo Build OK: collective-launcher.exe
+echo Build OK: collective-loader.exe

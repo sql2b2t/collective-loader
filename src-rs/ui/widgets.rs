@@ -31,7 +31,11 @@ pub(super) fn md_combo_h(
         ui.memory_mut(|m| m.toggle_popup(combo_id));
     }
 
-    let anim_dur = if reduce_motion { 0.0 } else { 0.14 };
+    let anim_dur = if reduce_motion {
+        0.0
+    } else {
+        0.14 / editor::speed(ui.ctx())
+    };
     let hover_t =
         ui.ctx()
             .animate_bool_with_time(combo_id.with("hover"), resp.hovered() || open, anim_dur);
@@ -84,21 +88,29 @@ pub(super) fn md_combo_h(
         .add(Shape::convex_polygon(tri, theme.accent, Stroke::NONE));
 
     let mut changed = false;
-    egui::popup_below_widget(
+    let above = resp.rect.top() - ui.ctx().screen_rect().top();
+    let below = ui.ctx().screen_rect().bottom() - resp.rect.bottom();
+    let height = (above.max(below) - 30.).clamp(75., 302.);
+    let side = if below < (options.len() as f32 * 42. + 20.).min(320.) && above > below {
+        egui::AboveOrBelow::Above
+    } else {
+        egui::AboveOrBelow::Below
+    };
+    egui::popup_above_or_below_widget(
         ui,
         combo_id,
         &resp,
+        side,
         egui::PopupCloseBehavior::CloseOnClick,
         |ui| {
             ui.set_min_width(width - 10.0);
-            ui.set_max_height(240.0);
+            ui.set_max_height(height + 10.);
             egui::Frame::none()
-                .fill(theme.raised)
                 .rounding(Rounding::same(12.0))
                 .inner_margin(egui::Margin::same(5.0))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(240.0)
+                        .max_height(height)
                         .show(ui, |ui| {
                             for &opt in options {
                                 let is_sel = *selected == opt;
@@ -197,7 +209,6 @@ pub(super) fn md_color_picker(
         egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
             egui::Frame::none()
-                .fill(theme.surface)
                 .rounding(Rounding::same(16.0))
                 .inner_margin(egui::Margin::same(12.0))
                 .show(ui, |ui| {
@@ -298,7 +309,11 @@ pub(super) fn primary_button(
             egui::Sense::hover()
         },
     );
-    let anim_dur = if reduce_motion { 0.0 } else { 0.14 };
+    let anim_dur = if reduce_motion {
+        0.0
+    } else {
+        0.14 / editor::speed(ui.ctx())
+    };
     let hover_t =
         ui.ctx()
             .animate_bool_with_time(resp.id.with("hover"), enabled && resp.hovered(), anim_dur);
@@ -310,13 +325,27 @@ pub(super) fn primary_button(
     let press = ui.ctx().animate_bool_with_time(
         resp.id.with("press"),
         enabled && resp.is_pointer_button_down_on(),
-        if reduce_motion { 0.0 } else { 0.09 },
+        if reduce_motion {
+            0.0
+        } else {
+            0.09 / editor::speed(ui.ctx())
+        },
     );
     let surface = if reduce_motion {
         rect
     } else {
         rect.shrink(press * 1.5)
+            .translate(Vec2::new(0., -1.6 * hover_t * (1. - press)))
     };
+    if !reduce_motion && hover_t > 0. {
+        for radius in [2., 4., 6.] {
+            ui.painter().rect_filled(
+                surface.expand(radius),
+                22. + radius,
+                theme.accent.gamma_multiply(0.055 * hover_t * (1. - press)),
+            );
+        }
+    }
     let fill = lerp_color(fill, theme.background, press * 0.12);
     let text_col = if enabled {
         theme.on_accent
@@ -333,7 +362,7 @@ pub(super) fn primary_button(
         );
     }
     ui.painter().text(
-        rect.center(),
+        surface.center(),
         egui::Align2::CENTER_CENTER,
         label,
         bold_font(13.0),
@@ -362,7 +391,11 @@ pub(super) fn tonal_button(
             egui::Sense::hover()
         },
     );
-    let anim_dur = if reduce_motion { 0.0 } else { 0.14 };
+    let anim_dur = if reduce_motion {
+        0.0
+    } else {
+        0.14 / editor::speed(ui.ctx())
+    };
     let hover_t =
         ui.ctx()
             .animate_bool_with_time(resp.id.with("hover"), enabled && resp.hovered(), anim_dur);
@@ -374,7 +407,11 @@ pub(super) fn tonal_button(
     let press = ui.ctx().animate_bool_with_time(
         resp.id.with("press"),
         enabled && resp.is_pointer_button_down_on(),
-        if reduce_motion { 0.0 } else { 0.09 },
+        if reduce_motion {
+            0.0
+        } else {
+            0.09 / editor::speed(ui.ctx())
+        },
     );
     let surface = if reduce_motion {
         rect
@@ -392,13 +429,26 @@ pub(super) fn tonal_button(
             Stroke::new(1.5_f32, theme.accent),
         );
     }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(13.0),
-        text_col,
-    );
+    if let Some(icon) = match label {
+        "↻" => Some("refresh-cw"),
+        "×" => Some("x"),
+        _ => None,
+    } {
+        glyph(
+            ui,
+            icon,
+            Rect::from_center_size(rect.center(), Vec2::splat(15.)),
+            text_col,
+        );
+    } else {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(13.0),
+            text_col,
+        );
+    }
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -559,10 +609,21 @@ pub(super) fn draw_progress_bar(
 ) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 4.0), egui::Sense::hover());
-    let dur = if reduce_motion { 0.0 } else { 0.20 };
+    let dur = if reduce_motion {
+        0.0
+    } else {
+        0.20 / editor::speed(ui.ctx())
+    };
     let active_t = ui
         .ctx()
         .animate_bool_with_time(Id::new("busy_progress"), busy, dur);
+    let fraction = motion::glide(
+        ui.ctx(),
+        Id::new("download_fraction"),
+        progress.unwrap_or_default().clamp(0., 1.),
+        29.,
+        reduce_motion || progress.is_none() || !busy,
+    );
     if active_t <= 0.01 {
         ui.painter()
             .rect_filled(rect, Rounding::same(2.0), theme.track_idle);
@@ -576,8 +637,8 @@ pub(super) fn draw_progress_bar(
         theme.accent.b(),
         (active_t * 255.0).round() as u8,
     );
-    if let Some(frac) = progress {
-        let filled_w = (width * frac.clamp(0.0, 1.0)).max(2.0);
+    if progress.is_some() {
+        let filled_w = (width * fraction).max(2.0);
         let bar_rect =
             Rect::from_min_max(rect.min, Pos2::new(rect.left() + filled_w, rect.bottom()));
         ui.painter()
@@ -589,7 +650,7 @@ pub(super) fn draw_progress_bar(
             .rect_filled(rect, Rounding::same(2.0), theme.accent);
         return;
     }
-    let raw_t = (ui.ctx().input(|i| i.time) as f32 * 0.85).fract();
+    let raw_t = (ui.ctx().input(|i| i.time) as f32 * editor::speed(ui.ctx()) * 0.85).fract();
     let t = raw_t * raw_t * (3.0 - 2.0 * raw_t);
     let seg_w = (width * 0.35).max(30.0);
     let x0 = rect.left() - seg_w + (width + seg_w) * t;

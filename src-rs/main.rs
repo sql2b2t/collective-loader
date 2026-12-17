@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accounts;
 mod cache;
 mod config;
 mod diagnostics;
@@ -15,6 +16,8 @@ mod preparation;
 mod profiles;
 mod recovery;
 mod shader;
+mod skins;
+mod snapshots;
 mod theme;
 mod ui;
 
@@ -95,6 +98,7 @@ fn main() {
                 root: &root,
                 resources_root: &root,
                 user,
+                ely: None,
                 java_path: &java_path,
                 client_jar: &client,
                 ram_mb: 3072,

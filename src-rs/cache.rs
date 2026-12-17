@@ -389,3 +389,124 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 }
+
+/// Only disposable acceleration indexes and abandoned client download fragments are candidates.
+/// The client cache also holds offline and rollback JARs, which must never be removed here.
+pub(crate) fn cleanup_candidates(remove: bool) -> Result<(u64, usize), String> {
+    if remove {
+        let mut files = lock(verified());
+        files.store.entries.clear();
+        files.dirty = false;
+        drop(files);
+        let mut java = lock(java_versions());
+        java.store.entries.clear();
+        java.dirty = false;
+    }
+    cleanup_candidates_in(&default_root_dir(), remove)
+}
+
+fn cleanup_candidates_in(root: &Path, remove: bool) -> Result<(u64, usize), String> {
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    let mut errors = Vec::new();
+    let mut consider = |path: &Path| {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.file_type().is_file() {
+            return;
+        }
+        if remove {
+            match fs::remove_file(path) {
+                Ok(()) => {
+                    bytes = bytes.saturating_add(meta.len());
+                    count += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
+        } else {
+            bytes = bytes.saturating_add(meta.len());
+            count += 1;
+        }
+    };
+    let cache_dir = root.join(".cache");
+    if fs::symlink_metadata(&cache_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        for name in ["verified-files.json", "java-versions.json"] {
+            consider(&cache_dir.join(name));
+        }
+    }
+    let client_dir = root.join("client-jars");
+    if fs::symlink_metadata(&client_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        let mut scan = || -> Result<(), String> {
+            let entries = fs::read_dir(&client_dir).map_err(|e| e.to_string())?;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !(name.starts_with("client-") && name.ends_with(".jar.part")) {
+                    continue;
+                }
+                let old = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age >= std::time::Duration::from_secs(7 * 86400));
+                if old {
+                    consider(&entry.path());
+                }
+            }
+            Ok(())
+        };
+        if remove {
+            crate::lock::with_install_lock(&client_dir, scan)?;
+        } else {
+            scan()?;
+        }
+    }
+    if errors.is_empty() {
+        Ok((bytes, count))
+    } else {
+        Err(format!(
+            "Удалено {count} файлов ({bytes} байт); ошибки: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    #[test]
+    fn cleanup_preserves_client_jars_and_unrelated_files() {
+        let root = std::env::temp_dir().join(format!(
+            "collective-cleanup-{}",
+            crate::launcher::unique_stamp()
+        ));
+        let indexes = root.join(".cache");
+        let clients = root.join("client-jars");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::create_dir_all(&clients).unwrap();
+        fs::write(indexes.join("verified-files.json"), b"1234").unwrap();
+        fs::write(indexes.join("other"), b"preserve").unwrap();
+        fs::write(clients.join("active.jar"), b"preserve").unwrap();
+        fs::write(clients.join("client-new.jar.part"), b"preserve").unwrap();
+        let old = clients.join("client-old.jar.part");
+        fs::write(&old, b"old").unwrap();
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400),
+            ))
+            .unwrap();
+        assert_eq!(cleanup_candidates_in(&root, false).unwrap(), (7, 2));
+        assert_eq!(cleanup_candidates_in(&root, true).unwrap(), (7, 2));
+        assert!(!old.exists());
+        assert!(indexes.join("other").exists());
+        assert!(clients.join("active.jar").exists());
+        assert!(clients.join("client-new.jar.part").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

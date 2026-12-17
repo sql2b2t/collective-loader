@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::lock::{with_install_lock, RunningGameGuard};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,46 @@ const GAME_FILES: &[&str] = &[
 ];
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) const VISUAL_KEYS: &[(&str, &str)] = &[
+    ("sceneWorld", "sakura"),
+    ("scenePhase", "auto"),
+    ("sceneFilePhase", "day"),
+    ("scenePetals", "true"),
+    ("sceneWater", "true"),
+    ("sceneParallax", "true"),
+    ("sceneAmount", "58"),
+    ("sceneStrength", "62"),
+    ("sceneWeather", "auto"),
+    ("wallpaperPaused", "false"),
+    ("uiCorners", "100"),
+    ("uiOpacity", "76"),
+    ("uiScale", "100"),
+    ("uiSpeed", "100"),
+    ("uiGlass", "true"),
+    ("theme", crate::theme::SCENE),
+    ("theme.previous", crate::theme::PINK),
+    ("theme.background", ""),
+    ("theme.surface", ""),
+    ("theme.text", ""),
+    ("theme.accent", ""),
+];
+
+fn portable_appearance(props: &Properties) -> BTreeMap<String, String> {
+    VISUAL_KEYS
+        .iter()
+        .filter_map(|&(key, default)| {
+            let value = props.get_opt(key)?;
+            // A ZIP cannot refer to local wallpaper files on another machine.
+            let value = if key == "sceneWorld" && value == "custom" {
+                default
+            } else {
+                value
+            };
+            Some((key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     format: u32,
@@ -30,6 +70,8 @@ struct Manifest {
     minecraft: String,
     ram_mb: u32,
     gc: String,
+    #[serde(default)]
+    appearance: BTreeMap<String, String>,
 }
 
 struct Scratch(PathBuf);
@@ -163,8 +205,18 @@ fn profile_settings(
     gc: &str,
     jvm_args: Option<&str>,
     custom_java: Option<&str>,
+    appearance: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let mut props = Properties::default();
+    for &(key, default) in VISUAL_KEYS {
+        if key == "sceneWorld" && appearance.get(key).is_some_and(|v| v == "custom") {
+            props.set(key, default);
+            continue;
+        }
+        if let Some(value) = appearance.get(key).filter(|v| v.len() <= 96) {
+            props.set(key, value);
+        }
+    }
     props.set("ramMb", ram_mb.clamp(1024, 65536).to_string());
     props.set(
         "jvmGc",
@@ -194,6 +246,7 @@ pub struct ProfileSource<'a> {
     pub ram_mb: u32,
     pub gc: &'a str,
     pub include_worlds: bool,
+    pub appearance: &'a Properties,
 }
 
 pub fn clone_profile(
@@ -224,7 +277,18 @@ pub fn clone_profile(
         source.gc,
         Some(jvm_args),
         custom_java,
+        &portable_appearance(source.appearance),
     )?;
+    // A local clone can reference the same wallpaper. ZIPs never contain a local path.
+    if let Some(file) = source.appearance.get_opt("sceneFile") {
+        let path = stage.0.join(SETTINGS);
+        let mut props = Properties::load_from(&path)?;
+        props.set("sceneFile", file);
+        if source.appearance.get_opt("sceneWorld") == Some("custom") {
+            props.set("sceneWorld", "custom");
+        }
+        props.save_to(&path)?;
+    }
     install_profile(source.root, source.mc, name, &stage.0)
 }
 
@@ -249,6 +313,7 @@ pub fn export_profile(source: &ProfileSource<'_>, output: &Path) -> Result<(), S
             minecraft: source.mc.into(),
             ram_mb: source.ram_mb,
             gc: source.gc.into(),
+            appearance: portable_appearance(source.appearance),
         };
         let mut seen = std::collections::HashMap::new();
         zip.write_all(&serde_json::to_vec(&manifest).map_err(error)?)
@@ -319,13 +384,240 @@ pub fn import_profile(root: &Path, input: &Path, mc: &str, name: &str) -> Result
             .map_err(error)?;
         io::copy(&mut file, &mut output).map_err(error)?;
     }
-    profile_settings(&stage.0, manifest.ram_mb, &manifest.gc, None, None)?;
+    profile_settings(
+        &stage.0,
+        manifest.ram_mb,
+        &manifest.gc,
+        None,
+        None,
+        &manifest.appearance,
+    )?;
     install_profile(root, mc, name, &stage.0)
+}
+
+#[derive(Clone, Debug)]
+pub struct Trashed {
+    id: String,
+    pub name: String,
+    pub time: u64,
+}
+
+impl Trashed {
+    pub fn key(&self) -> &str {
+        &self.id
+    }
+}
+
+pub fn trash_list(root: &Path, mc: &str) -> Vec<Trashed> {
+    let mut result = Vec::new();
+    for dir in fs::read_dir(profiles_dir(root, mc))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Some(id) = dir.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(stamp) = id.strip_prefix(".trash-") else {
+            continue;
+        };
+        let Some(nanos) = stamp.split('-').next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        if !dir.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(name) = fs::read_to_string(dir.path().join(PROFILE_NAME_FILE)) else {
+            continue;
+        };
+        let name = name.trim().to_owned();
+        if valid_profile_name(&name) {
+            result.push(Trashed {
+                id,
+                name,
+                time: nanos / 1_000_000_000,
+            });
+        }
+    }
+    result.sort_by(|a, b| b.id.cmp(&a.id));
+    result
+}
+
+pub enum Edit {
+    Rename(String),
+    Trash,
+    Restore(Trashed, String),
+}
+
+fn replace_name(dir: &Path, name: &str) -> Result<(), String> {
+    let tmp = dir.join(format!(".name-{}", crate::launcher::unique_stamp()));
+    let mut f = File::create_new(&tmp).map_err(error)?;
+    let result = f.write_all(name.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = result.and_then(|_| fs::rename(&tmp, dir.join(PROFILE_NAME_FILE))) {
+        let _ = fs::remove_file(tmp);
+        return Err(error(e));
+    }
+    Ok(())
+}
+
+/// Move the complete profile on the same filesystem. The main profile is the install
+/// root itself and must never be treated as an ordinary profile directory.
+pub fn edit(root: &Path, mc: &str, current: &str, op: &Edit) -> Result<String, String> {
+    if find_target(mc).is_none() {
+        return Err("Неизвестная версия клиента".into());
+    }
+    let parent = profiles_dir(root, mc);
+    let (src, old) = if let Edit::Restore(entry, _) = op {
+        if !trash_list(root, mc)
+            .iter()
+            .any(|e| e.id == entry.id && e.name == entry.name)
+        {
+            return Err("Профиль в корзине изменился".into());
+        }
+        (parent.join(&entry.id), entry.name.as_str())
+    } else {
+        if !valid_profile_name(current) || !list_profiles(root, mc).iter().any(|s| s == current) {
+            return Err("Выбери существующий дополнительный профиль".into());
+        }
+        (profile_root(root, mc, current), current)
+    };
+    if !fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+        return Err("Профиль недоступен".into());
+    }
+    // Lock order matches the launcher and the content installer.
+    with_install_lock(&src, || {
+        with_install_lock(root, || {
+            RunningGameGuard::ensure_not_running(&src, mc)?;
+            let restoring = matches!(op, Edit::Restore(..));
+            if !restoring && !list_profiles(root, mc).iter().any(|s| s == current) {
+                return Err("Список профилей изменился".into());
+            }
+            let (dest, name) = match op {
+                Edit::Rename(name) | Edit::Restore(_, name) => {
+                    let name = name.trim();
+                    if !valid_profile_name(name) || name.to_lowercase() == "основной профиль"
+                    {
+                        return Err(
+                            "Введи до 24 букв, цифр, пробелов, дефисов или символов _".into()
+                        );
+                    }
+                    if list_profiles(root, mc).iter().any(|s| {
+                        (restoring || s != current) && s.to_lowercase() == name.to_lowercase()
+                    }) {
+                        return Err(format!("Профиль «{name}» уже существует"));
+                    }
+                    (profile_root(root, mc, name), name)
+                }
+                Edit::Trash => (
+                    parent.join(format!(".trash-{}", crate::launcher::unique_stamp())),
+                    old,
+                ),
+            };
+            if src != dest && fs::symlink_metadata(&dest).is_ok() {
+                return Err("Папка назначения уже существует".into());
+            }
+            // Case-only renames keep the same short ID. Old hex paths gain a display name too.
+            replace_name(&src, name)?;
+            if src != dest {
+                if let Err(e) = fs::rename(&src, &dest) {
+                    replace_name(&src, old)?;
+                    return Err(error(e));
+                }
+            }
+            Ok(if matches!(op, Edit::Trash) {
+                String::new()
+            } else {
+                name.to_string()
+            })
+        })
+    })
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct PlayHistory {
+    pub total_seconds: u64,
+    pub launches: u64,
+    pub recent: Vec<PlaySession>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct PlaySession {
+    pub start: u64,
+    pub seconds: u64,
+    pub success: bool,
+}
+
+const PLAY_HISTORY: &str = ".collective-playtime.json";
+impl PlayHistory {
+    pub fn load(game: &Path) -> Self {
+        fs::read(game.join(PLAY_HISTORY))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+    pub fn record(game: &Path, session: PlaySession) -> Result<(), String> {
+        let root = game.parent().ok_or("Нет папки профиля")?;
+        with_install_lock(root, || {
+            let mut data = Self::load(game);
+            data.total_seconds = data.total_seconds.saturating_add(session.seconds);
+            data.launches = data.launches.saturating_add(1);
+            data.recent.insert(0, session);
+            data.recent.truncate(12);
+            let tmp = game.join(format!(".play-{}", crate::launcher::unique_stamp()));
+            let bytes = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
+            fs::write(&tmp, bytes)
+                .and_then(|_| fs::rename(&tmp, game.join(PLAY_HISTORY)))
+                .map_err(|e| {
+                    let _ = fs::remove_file(tmp);
+                    e.to_string()
+                })
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_local_clones_keep_private_wallpaper_paths() {
+        let temp = scratch(&std::env::temp_dir()).unwrap();
+        let root = &temp.0;
+        let mc = "1.21.11";
+        fs::create_dir_all(root.join(mc)).unwrap();
+        let archive = root.join("profile.zip");
+        let mut look = Properties::default();
+        look.set("sceneWorld", "custom");
+        look.set("sceneFile", "/private/обои.mp4");
+        look.set("sceneWeather", "snow");
+        look.set("uiScale", "120");
+        let source = ProfileSource {
+            appearance: &look,
+            root,
+            mc,
+            name: "",
+            ram_mb: 4096,
+            gc: "G1GC",
+            include_worlds: false,
+        };
+        export_profile(&source, &archive).unwrap();
+        let mut zip = ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        let manifest = read_manifest(&mut zip).unwrap();
+        assert!(!manifest.appearance.contains_key("sceneFile"));
+        import_profile(root, &archive, mc, "Импорт").unwrap();
+        let settings =
+            |name| Properties::load_from(&profile_root(root, mc, name).join(SETTINGS)).unwrap();
+        let imported = settings("Импорт");
+        assert_eq!(imported.get_opt("sceneWorld"), Some("sakura"));
+        assert!(imported.get_opt("sceneFile").is_none());
+        assert_eq!(imported.get_opt("sceneWeather"), Some("snow"));
+        assert_eq!(imported.get_opt("uiScale"), Some("120"));
+        clone_profile(&source, "Копия", "", None).unwrap();
+        let cloned = settings("Копия");
+        assert_eq!(cloned.get_opt("sceneWorld"), Some("custom"));
+        assert_eq!(cloned.get_opt("sceneFile"), look.get_opt("sceneFile"));
+    }
 
     #[test]
     fn portable_profiles_preserve_disabled_mods_and_optional_worlds() {
@@ -339,7 +631,12 @@ mod tests {
         fs::write(game.join("mods/collective.jar"), b"managed mod").unwrap();
         fs::write(game.join("saves/Мир/level.dat"), b"world").unwrap();
         let archive = root.join("profile.zip");
+        let mut look = Properties::default();
+        look.set("theme", crate::theme::SCENE);
+        look.set("sceneWorld", "bg4");
+        look.set("account", "local:alice");
         let source = ProfileSource {
+            appearance: &look,
             root,
             mc,
             name: "",
@@ -356,6 +653,10 @@ mod tests {
         );
         assert!(!imported.join(mc).join("mods/collective.jar").exists());
         assert!(!imported.join(mc).join("saves").exists());
+        let prefs = Properties::load_from(&imported.join(SETTINGS)).unwrap();
+        assert_eq!(prefs.get_opt("sceneWorld"), Some("bg4"));
+        assert_eq!(prefs.get_opt("theme"), Some(crate::theme::SCENE));
+        assert!(prefs.get_opt("account").is_none());
         assert!(import_profile(root, &archive, mc, "Импорт").is_err());
         let source = ProfileSource {
             include_worlds: true,
@@ -363,6 +664,12 @@ mod tests {
         };
         clone_profile(&source, "Копия", "-ea", Some("java-local")).unwrap();
         let cloned = profile_root(root, mc, "Копия");
+        assert_eq!(
+            Properties::load_from(&cloned.join(SETTINGS))
+                .unwrap()
+                .get_opt("sceneWorld"),
+            Some("bg4")
+        );
         assert_eq!(
             fs::read(cloned.join(mc).join("saves/Мир/level.dat")).unwrap(),
             b"world"
@@ -379,6 +686,73 @@ mod tests {
                 .get("java", ""),
             "java-local"
         );
+    }
+
+    #[test]
+    fn rename_trash_and_restore_keep_world_and_history() {
+        let temp = scratch(&std::env::temp_dir()).unwrap();
+        let root = &temp.0;
+        let mc = "1.21.11";
+        let a = crate::config::create_profile(root, mc, "Сборка").unwrap();
+        fs::create_dir_all(a.join(mc).join("saves/World")).unwrap();
+        fs::write(a.join(mc).join("saves/World/level.dat"), "save").unwrap();
+        for start in 1..=16 {
+            PlayHistory::record(
+                &a.join(mc),
+                PlaySession {
+                    start,
+                    seconds: 20,
+                    success: start % 2 == 0,
+                },
+            )
+            .unwrap();
+        }
+        let guard = RunningGameGuard::acquire_shared(&a, mc).unwrap();
+        assert!(edit(root, mc, "Сборка", &Edit::Trash).is_err());
+        drop(guard);
+        assert!(edit(root, mc, "", &Edit::Trash).is_err());
+        for name in ["сборка", "Новое"] {
+            let from = list_profiles(root, mc).pop().unwrap();
+            assert_eq!(
+                edit(root, mc, &from, &Edit::Rename(name.into())).unwrap(),
+                name
+            );
+        }
+        assert_eq!(edit(root, mc, "Новое", &Edit::Trash).unwrap(), "");
+        assert!(list_profiles(root, mc).is_empty());
+        let old = trash_list(root, mc).pop().unwrap();
+        crate::config::create_profile(root, mc, "Новое").unwrap();
+        assert!(edit(root, mc, "", &Edit::Restore(old.clone(), "новое".into())).is_err());
+        edit(root, mc, "", &Edit::Restore(old, "Копия".into())).unwrap();
+        assert!(trash_list(root, mc).is_empty());
+        let game = profile_root(root, mc, "Копия").join(mc);
+        assert_eq!(
+            fs::read(game.join("saves/World/level.dat")).unwrap(),
+            b"save"
+        );
+        let play = PlayHistory::load(&game);
+        assert_eq!(
+            (play.launches, play.total_seconds, play.recent.len()),
+            (16, 320, 12)
+        );
+        assert_eq!(play.recent[0].start, 16);
+    }
+
+    #[test]
+    fn edit_refuses_collision_and_upgrades_legacy_path() {
+        let temp = scratch(&std::env::temp_dir()).unwrap();
+        let root = &temp.0;
+        let mc = "1.21.11";
+        crate::config::create_profile(root, mc, "Taken").unwrap();
+        let legacy = profiles_dir(root, mc).join(hex::encode("Old"));
+        fs::create_dir_all(&legacy).unwrap();
+        assert!(edit(root, mc, "Old", &Edit::Rename("TAKEN".into())).is_err());
+        assert!(edit(root, mc, "Old", &Edit::Rename("Основной профиль".into())).is_err());
+        assert!(edit(root, mc, "Old", &Edit::Rename("../abc".into())).is_err());
+        assert!(legacy.is_dir());
+        edit(root, mc, "Old", &Edit::Rename("New".into())).unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(list_profiles(root, mc), ["New", "Taken"]);
     }
 
     #[test]
@@ -408,6 +782,7 @@ mod tests {
             fs::write(cfg.join(name), name).unwrap();
         }
         let src = ProfileSource {
+            appearance: &Properties::default(),
             root,
             mc,
             name: "",

@@ -83,9 +83,13 @@ pub fn managed_ids() -> HashSet<&'static str> {
 }
 
 pub fn default_root_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".collective-launcher")
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let current = home.join(".collective-loader");
+    let legacy = home.join(".collective-launcher");
+    if !current.exists() && legacy.is_dir() {
+        return legacy;
+    }
+    current
 }
 
 pub fn profiles_dir(root: &Path, mc: &str) -> PathBuf {
@@ -192,13 +196,14 @@ pub fn settings_file_path() -> PathBuf {
 
 #[derive(Clone, Debug, Default)]
 pub struct Properties {
+    pub(crate) write_blocked: bool,
     entries: BTreeMap<String, String>,
 }
 
 impl Properties {
     pub fn load_from(path: &Path) -> Result<Self, String> {
         let mut props = Self::default();
-        if !path.exists() {
+        if !path.try_exists().map_err(|e| e.to_string())? {
             return Ok(props);
         }
         let bytes = fs::read(path)
@@ -228,6 +233,9 @@ impl Properties {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if self.write_blocked {
+            return Err("Запись настроек заблокирована. Проверь доступ к исходному файлу и перезапусти лаунчер.".into());
+        }
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)
             .map_err(|e| format!("Не удалось создать каталог настроек: {e}"))?;
@@ -441,4 +449,17 @@ fn escape_prop_val(s: &str) -> String {
         }
     }
     out
+}
+
+#[test]
+fn blocked_settings_cannot_overwrite_original() {
+    let path = std::env::temp_dir().join(crate::launcher::unique_stamp());
+    fs::write(&path, [0xff]).unwrap();
+    let props = Properties {
+        write_blocked: true,
+        ..Default::default()
+    };
+    assert!(props.clone().save_to(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), [0xff]);
+    fs::remove_file(path).unwrap();
 }

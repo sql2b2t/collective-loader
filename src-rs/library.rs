@@ -9,9 +9,33 @@ use std::fs;
 use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 
+fn publish_import(
+    tmp: &Path,
+    dest: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match link(tmp, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
+    }
+    copy_import(fs::File::open(tmp)?, dest)
+}
+
+fn copy_import(mut input: impl Read, dest: &Path) -> std::io::Result<()> {
+    let mut output = fs::File::create_new(dest)?;
+    let result = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    drop(output);
+    if result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    result
+}
+
 pub fn import_jars(root: &Path, mc: &str, paths: &[PathBuf]) -> Result<String, String> {
     with_install_lock(root, || {
         RunningGameGuard::ensure_not_running(root, mc)?;
+        crate::snapshots::recover_locked(root, mc)?;
         let dir = root.join(mc).join("mods");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let existing = list_installed_content(root, mc, ContentKind::Mod)?;
@@ -35,7 +59,8 @@ pub fn import_jars(root: &Path, mc: &str, paths: &[PathBuf]) -> Result<String, S
                 .and_then(|n| n.to_str())
                 .ok_or("Недопустимое имя файла")?;
             let key = name.to_lowercase();
-            if !key.ends_with(".jar")
+            if !crate::snapshots::safe_name(name)
+                || !key.ends_with(".jar")
                 || managed_files().contains_key(key.as_str())
                 || !names.insert(key)
             {
@@ -47,6 +72,9 @@ pub fn import_jars(root: &Path, mc: &str, paths: &[PathBuf]) -> Result<String, S
                 return Err(format!("Мод {id} уже есть в профиле или входит в сборку"));
             }
             pending.push((src, dir.join(name), id));
+        }
+        if !pending.is_empty() {
+            crate::snapshots::capture_locked(root, mc, "Перед импортом модов")?;
         }
         let mut created = Vec::new();
         for (src, dest, id) in pending {
@@ -62,7 +90,8 @@ pub fn import_jars(root: &Path, mc: &str, paths: &[PathBuf]) -> Result<String, S
                         if fabric_mod_id(&tmp).as_ref() != Some(&id) {
                             return Err("Файл изменился во время импорта".to_string());
                         }
-                        fs::hard_link(&tmp, &dest).map_err(|e| format!("Ошибка импорта {id}: {e}"))
+                        publish_import(&tmp, &dest, |a, b| fs::hard_link(a, b))
+                            .map_err(|e| format!("Ошибка импорта {id}: {e}"))
                     })();
                     let _ = fs::remove_file(tmp);
                     result
@@ -90,6 +119,7 @@ pub fn import_jars(root: &Path, mc: &str, paths: &[PathBuf]) -> Result<String, S
 pub fn toggle_group(root: &Path, mc: &str, items: &[InstalledMod]) -> Result<String, String> {
     with_install_lock(root, || {
         RunningGameGuard::ensure_not_running(root, mc)?;
+        crate::snapshots::recover_locked(root, mc)?;
         let current = list_installed_content(root, mc, ContentKind::Mod)?;
         let mut tasks = Vec::new();
         let mut targets = HashSet::new();
@@ -150,6 +180,9 @@ pub fn toggle_group(root: &Path, mc: &str, items: &[InstalledMod]) -> Result<Str
                     }
                 }
             }
+        }
+        if !tasks.is_empty() {
+            crate::snapshots::capture_locked(root, mc, "Перед переключением модов")?;
         }
         // Unlike rename on Unix, a hard link cannot replace a concurrent destination.
         fn move_new(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -266,6 +299,14 @@ impl Nested {
 }
 
 pub fn inspect(root: &Path, mc: &str) -> Result<String, String> {
+    let (checked, mut issues) = compatibility(root, mc)?;
+    if issues.is_empty() {
+        issues.push("Явных конфликтов не найдено.".into());
+    }
+    Ok(format!("Minecraft {mc} · проверено модов: {checked}\n\n{}\n\nПроверка по fabric.mod.json предварительная. Выбор версий вложенных библиотек, псевдонимы, Java и сложные диапазоны версий проверит загрузчик.",issues.join("\n\n")))
+}
+
+pub fn compatibility(root: &Path, mc: &str) -> Result<(usize, Vec<String>), String> {
     let list = list_installed_content(root, mc, ContentKind::Mod)?;
     let mut enabled = HashMap::new();
     let mut disabled = HashSet::new();
@@ -364,10 +405,9 @@ pub fn inspect(root: &Path, mc: &str) -> Result<String, String> {
             "Не все вложенные библиотеки удалось прочитать в пределах лимитов проверки.".into(),
         );
     }
-    if issues.is_empty() {
-        issues.push("Явных конфликтов не найдено.".into());
-    }
-    Ok(format!("Minecraft {mc} · проверено модов: {}\n\n{}\n\nПроверка по fabric.mod.json предварительная. Выбор версий вложенных библиотек, псевдонимы, Java и сложные диапазоны версий проверит загрузчик.",metadata.len(),issues.join("\n\n")))
+    issues.sort();
+    issues.dedup();
+    Ok((metadata.len(), issues))
 }
 
 // Only draw conclusions for supported predicates. Unknown constraints are not mismatches.
@@ -456,6 +496,65 @@ mod tests {
     use serde_json::json;
     use std::io::Write;
     #[test]
+    fn storage_error_does_not_leave_partial_import() {
+        struct Full;
+        impl Read for Full {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+        }
+        let dst = std::env::temp_dir().join(unique_stamp());
+        let source = Cursor::new(b"partial").chain(Full);
+        assert_eq!(
+            copy_import(source, &dst).unwrap_err().kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        assert!(!dst.exists());
+    }
+    #[test]
+    fn import_copy_fallback_preserves_existing_files() {
+        let root = std::env::temp_dir().join(unique_stamp());
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("temp");
+        let dst = root.join("test.jar");
+        fs::write(&src, b"jar").unwrap();
+        let unsupported = |_: &Path, _: &Path| Err(std::io::ErrorKind::Unsupported.into());
+        publish_import(&src, &dst, unsupported).unwrap();
+        fs::write(&src, b"changed").unwrap();
+        assert!(publish_import(&src, &dst, unsupported).is_err());
+        assert_eq!(fs::read(dst).unwrap(), b"jar");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn legacy_invalid_name_can_be_removed_with_backup() {
+        let root = std::env::temp_dir().join(unique_stamp());
+        let mods = root.join("1.21.11/mods");
+        fs::create_dir_all(&mods).unwrap();
+        let path = mods.join("test:mod.jar");
+        fs::write(&path, b"legacy").unwrap();
+        let item = list_installed_content(&root, "1.21.11", ContentKind::Mod)
+            .unwrap()
+            .remove(0);
+        let backup = crate::modrinth::delete_installed_mod_with_shared(&root, &root, &item)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(backup).unwrap(), b"legacy");
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn import_rejects_unsnapshotable_names() {
+        let root = std::env::temp_dir().join(unique_stamp());
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("test:mod.jar");
+        jar(&src, json!({"id":"testmod","version":"1"}));
+        assert!(import_jars(&root, "1.21.11", &[src]).is_err());
+        assert_eq!(fs::read_dir(root.join("1.21.11/mods")).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn constraints_are_conservative() {
         assert_eq!(matches_rule("1.2.3", &json!([">=2", "1.2.*"])), Some(true));
         assert_eq!(matches_rule("1.2.3", &json!(">=1.2 <1.2.3")), Some(false));
@@ -471,6 +570,27 @@ mod tests {
     }
 
     #[test]
+    fn deleting_reserved_id_preserves_original_outside_mods() {
+        let root = std::env::temp_dir().join(unique_stamp());
+        let mc = "1.21.11";
+        let dir = root.join(mc).join("mods");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kotlin-1.jar");
+        jar(&path, json!({"id":"fabric-language-kotlin","version":"1"}));
+        let bytes = fs::read(&path).unwrap();
+        let item = list_installed_content(&root, mc, ContentKind::Mod)
+            .unwrap()
+            .remove(0);
+        let backup = crate::modrinth::delete_installed_mod_with_shared(&root, &root, &item)
+            .unwrap()
+            .unwrap();
+        assert!(!path.exists());
+        assert!(backup.starts_with(root.join(mc).join("removed-mods")));
+        assert_eq!(fs::read(backup).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn mixed_toggle_checks_final_ids_and_preserves_files() {
         let root = std::env::temp_dir().join(unique_stamp());
         let mc = "1.21.11";
@@ -483,6 +603,7 @@ mod tests {
         );
         let list = list_installed_content(&root, mc, ContentKind::Mod).unwrap();
         let disabled = list.iter().find(|m| !m.enabled).unwrap().clone();
+        assert!(crate::modrinth::toggle_installed_mod(&root, &disabled).is_err());
         assert!(toggle_group(&root, mc, std::slice::from_ref(&disabled)).is_err());
         assert!(toggle_group(&root, mc, &[disabled.clone(), disabled]).is_err());
         toggle_group(&root, mc, &list).unwrap();

@@ -48,7 +48,7 @@ pub(super) fn request_hyprland_floating(height: u32) {
                                     format!("hl.dsp.window.float({{window='{sel}',action='set'}})");
                                 if dispatch(&[&lua_float]) {
                                     let lua_resize = format!(
-                                        "hl.dsp.window.resize({{window='{sel}',x=420,y={height}}})"
+                                        "hl.dsp.window.resize({{window='{sel}',x=1010,y={height}}})"
                                     );
                                     let lua_center =
                                         format!("hl.dsp.window.center({{window='{sel}'}})");
@@ -58,7 +58,7 @@ pub(super) fn request_hyprland_floating(height: u32) {
                                     let _ = dispatch(&["setfloating", &sel]);
                                     let _ = dispatch(&[
                                         "resizewindowpixel",
-                                        &format!("exact 420 {height},{sel}"),
+                                        &format!("exact 1010 {height},{sel}"),
                                     ]);
                                     let _ = dispatch(&["setprop", &sel, "rounding", "24"]);
                                 }

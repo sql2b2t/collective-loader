@@ -32,22 +32,23 @@ impl CollectiveApp {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let backup = path.with_extension(format!("properties.corrupt-{stamp}"));
+                let mut defaults = Properties::default();
                 let note = match std::fs::rename(&path, &backup) {
                     Ok(()) => format!(
                         "{e}\n\nПовреждённый файл сохранён как {}. Настройки сброшены.",
                         backup.display()
                     ),
-                    Err(_) => e,
+                    Err(reason) => {
+                        defaults.write_blocked = true;
+                        format!("{e}\nНе удалось сохранить резервную копию: {reason}. Запись настроек заблокирована до перезапуска.")
+                    }
                 };
-                (
-                    Properties::default(),
-                    Some(note),
-                    "Ошибка загрузки настроек".to_string(),
-                )
+                (defaults, Some(note), "Ошибка загрузки настроек".to_string())
             }
         };
-        let palette = palette_from_props(&props);
-        let theme_name = selected_theme(&props);
+        let appearance = manager::appearance(&props, None);
+        let palette = palette_from_props(&appearance);
+        let theme_name = selected_theme(&appearance);
 
         let default_mc = {
             let v = props.get("version", "1.21.11");
@@ -58,7 +59,8 @@ impl CollectiveApp {
             }
         };
         let install_dir = props.get("directory", &default_root_dir().to_string_lossy());
-        let username = props.get("username", "Player");
+        let accounts = accounts_ui::AccountUi::new(&props);
+        let username = accounts.list.current().name.clone();
         let system_ram_mb = java::system_ram_mb();
         // Leave ~2 GB for the OS and the launcher itself.
         let max_ram_mb = system_ram_mb.saturating_sub(2048).clamp(1024, 65536);
@@ -77,14 +79,15 @@ impl CollectiveApp {
 
         ResolvedTheme::from_palette(&palette).apply(&cc.egui_ctx);
 
-        let shader_opt = cc
-            .gl
-            .as_ref()
-            .filter(|_| custom_chrome)
-            .and_then(|gl| BackdropShader::new(gl).ok());
+        let shader_opt = cc.gl.as_ref().filter(|_| custom_chrome).and_then(|gl| {
+            BackdropShader::new(gl)
+                .inspect_err(|e| eprintln!("{e}"))
+                .ok()
+        });
         let shader = Arc::new(Mutex::new(shader_opt));
 
         let initial_tab = match std::env::var("COLLECTIVE_TEST_TAB").ok().as_deref() {
+            Some("diagnostics") => Tab::Diagnostics,
             Some("mods") => Tab::Mods,
             Some("settings") => Tab::Settings,
             _ => Tab::Install,
@@ -94,14 +97,23 @@ impl CollectiveApp {
             rt,
             tx,
             rx,
+            offline_launch: props.get("offlineLaunch", "false") == "true",
             props,
+            appearance,
+            manager: Default::default(),
+            wallpaper: Default::default(),
+            scene_state: Default::default(),
+            startup: Default::default(),
+            glass: glass::Glass::new(cc.gl.as_deref().filter(|_| custom_chrome)),
+            health: health::Health::new(cc),
+            review: None,
             palette,
             theme_name,
             tab: initial_tab,
+            sheet: None,
             prep_tasks: 0,
             launch_stage: None,
             preparation: None,
-            offline_launch: false,
             running_games: 0,
             close_prompt: false,
             dl_progress: None,
@@ -157,6 +169,7 @@ impl CollectiveApp {
             icon_retry_at: HashMap::new(),
             installed_mods_generation: 0,
             icon_inflight: HashSet::new(),
+            accounts,
             username,
             java_mode_custom: false,
             java_path: String::new(),
@@ -174,11 +187,7 @@ impl CollectiveApp {
             logo_tex,
             typing_feedback: HashMap::new(),
             hyprland_requested: false,
-            last_window_height: if initial_tab == Tab::Settings {
-                510.0
-            } else {
-                530.0
-            },
+            last_window_height: 692.0,
             shader,
             shader_time: 0.0,
             last_frame_at: Instant::now(),
@@ -186,6 +195,7 @@ impl CollectiveApp {
             shader_pulse: 0.0,
             last_activity_at: Instant::now(),
             applied_palette: None,
+            palette_fade: None,
             tab_anim_start: None,
             tab_slide_dir: 0.0,
         };
@@ -193,7 +203,9 @@ impl CollectiveApp {
             return app;
         }
         app.refresh_profiles();
-        if initial_tab == Tab::Mods {
+        if initial_tab == Tab::Diagnostics {
+            app.refresh_installed_mods();
+        } else if initial_tab == Tab::Mods {
             if app.mods_subtab == ModsSubTab::Installed {
                 app.refresh_installed_mods();
             } else {
@@ -241,6 +253,17 @@ impl CollectiveApp {
         self.props.save_to(&settings_file_path())
     }
 
+    pub(super) fn offline_checkbox(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .checkbox(&mut self.offline_launch, "Офлайн-запуск")
+            .changed()
+        {
+            self.props
+                .set("offlineLaunch", self.offline_launch.to_string());
+            self.autosave();
+        }
+    }
+
     pub(super) fn autosave(&mut self) {
         if let Err(e) = self.save_props() {
             self.show_error(e);
@@ -271,6 +294,7 @@ impl CollectiveApp {
     }
 
     pub(super) fn refresh_catalog(&mut self) {
+        self.refresh_installed_mods();
         if self.mod_results.is_empty() || !self.catalog_matches_filters() {
             self.search_mods(false);
         } else {
@@ -281,6 +305,7 @@ impl CollectiveApp {
     pub(super) fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                UiEvent::Review(dialog) => self.review = Some(dialog),
                 UiEvent::OpenFailed(err) => self.show_error(err),
                 UiEvent::Status(s) => {
                     self.status = s.clone();
@@ -302,6 +327,11 @@ impl CollectiveApp {
                         self.dl_progress = None;
                     }
                     self.running_games += 1;
+                    if self.props.get("minimizeOnLaunch", "true") == "true"
+                        && self.probe_log.is_none()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
                     self.refresh_launch_state();
                     if self.prep_tasks == 0 {
                         self.status = if self.running_games > 1 {
@@ -345,6 +375,20 @@ impl CollectiveApp {
                     self.status = "Профиль проверен".into();
                     self.repair_result = Some(summary);
                 }
+                UiEvent::ProfileEdited(result) => {
+                    self.prep_tasks = self.prep_tasks.saturating_sub(1);
+                    match result {
+                        Ok(name) => {
+                            self.select_profile(name);
+                            self.status = "Профили обновлены".into();
+                        }
+                        Err(err) => {
+                            self.status = "Профиль не изменён".into();
+                            self.show_error(err)
+                        }
+                    }
+                    self.invalidate_manager();
+                }
                 UiEvent::ProfileArchiveSelected(result) => {
                     self.prep_tasks = self.prep_tasks.saturating_sub(1);
                     match result {
@@ -371,6 +415,7 @@ impl CollectiveApp {
                     }
                 }
                 UiEvent::GameExited(res, source) => {
+                    self.invalidate_manager();
                     if self.probe_log.as_ref() == Some(&source.log) {
                         self.probe_log = None;
                         if let Some(probe) = self.probe.as_mut() {
@@ -380,6 +425,11 @@ impl CollectiveApp {
                         self.repair_result=Some(format!("Пробный запуск завершён без ошибки. Проверь пользовательские моды, паки и настройки исходного профиля.\n\nПапка теста сохранена отдельно\n{}",source.profile_root.display()));
                     }
                     self.running_games = self.running_games.saturating_sub(1);
+                    if self.running_games == 0
+                        && self.props.get("minimizeOnLaunch", "true") == "true"
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    }
                     if let Err(e) = res {
                         if self.prep_tasks == 0 && self.running_games == 0 {
                             self.status = "Minecraft завершился с ошибкой".to_string();
@@ -527,6 +577,12 @@ impl CollectiveApp {
                     }
                 }
                 UiEvent::ModChangeDone(res) => {
+                    if self.tab != Tab::Mods {
+                        self.status = match &res {
+                            Ok(msg) => msg.lines().next().unwrap_or_default().into(),
+                            Err(_) => "Не удалось изменить набор модов".into(),
+                        };
+                    }
                     self.prep_tasks = self.prep_tasks.saturating_sub(1);
                     self.refresh_installed_mods();
                     match res {
@@ -694,6 +750,17 @@ impl CollectiveApp {
             return;
         };
         self.commit_directory();
+        let ely = if repair {
+            None
+        } else {
+            match self.accounts.list.current().launch() {
+                Ok(session) => session,
+                Err(message) => {
+                    self.accounts.require_login(message);
+                    return;
+                }
+            }
+        };
         let settings = if repair {
             Ok((None, None))
         } else {
@@ -763,7 +830,11 @@ impl CollectiveApp {
 
         self.prep_tasks += 1;
         self.dl_progress = None;
-        self.launch_stage = Some(LaunchStage::Client);
+        self.launch_stage = Some(if isolated || repair {
+            LaunchStage::Client
+        } else {
+            LaunchStage::Mods
+        });
         self.status = format!("Подготовка Minecraft {}…", target.mc);
 
         self.rt.spawn(async move {
@@ -785,6 +856,16 @@ impl CollectiveApp {
                     tx.send(UiEvent::GameSetupFailed(e.clone(), source.diagnose(&e)));
                     return;
                 }
+            }
+            if !isolated && !repair {
+                if let Err(e) = preparation
+                    .wait(review::preflight(run_root.clone(), target.mc, &tx))
+                    .await
+                {
+                    tx.send(UiEvent::GameSetupFailed(e, source));
+                    return;
+                }
+                tx.send(UiEvent::LaunchStage(LaunchStage::Client));
             }
             let tx_client = tx.clone();
             let tx_client_prog = tx.clone();
@@ -864,6 +945,7 @@ impl CollectiveApp {
                 root: &run_root,
                 resources_root: &root_abs,
                 user: &user,
+                ely: ely.as_deref(),
                 java_path: &java_bin,
                 client_jar: &client_jar,
                 ram_mb,
@@ -909,6 +991,7 @@ impl CollectiveApp {
     }
 
     pub(super) fn search_mods(&mut self, append: bool) {
+        self.catalog.search_due = None;
         let query = self.mod_query.trim().to_string();
         let version = self.mod_mc.clone();
         let kind = self.mod_kind;
@@ -936,6 +1019,7 @@ impl CollectiveApp {
         let filter = self.catalog.filter;
         let matches = self.catalog_matches_filters();
         let append = append && matches;
+        self.catalog.loading = true;
         if !append {
             self.mod_offset = 0;
             self.mod_results.clear();
@@ -1290,6 +1374,7 @@ impl CollectiveApp {
             _ => "Авто".into(),
         };
         self.extra_jvm_args = get("jvmArgs", "");
+        self.apply_profile_preferences(profile.as_ref());
     }
 
     pub(super) fn installed_client_path(&self) -> PathBuf {
@@ -1317,9 +1402,9 @@ impl CollectiveApp {
         // unsaved edits in Settings survive unrelated refreshes.
         let profile_dir = self.mods_root_dir();
         self.rollback_available = crate::mod_rollback::available(&profile_dir, &self.mod_mc);
-        if self.loaded_profile_dir.as_ref() != Some(&profile_dir) {
+        if self.loaded_profile_dir.as_ref() != Some(&profile_dir.join(&self.selected_mc)) {
             self.load_profile_settings();
-            self.loaded_profile_dir = Some(profile_dir);
+            self.loaded_profile_dir = Some(profile_dir.join(&self.selected_mc));
         }
         self.refresh_launch_state();
         self.mod_update = None;
@@ -1416,6 +1501,7 @@ impl CollectiveApp {
         let root = self.install_root();
         let mc = self.selected_mc.clone();
         let old_name = self.selected_profile.clone();
+        let appearance = self.appearance.clone();
         let ram_mb = self.ram_mb;
         let gc = self.gc_preset.clone();
         let extra = self.extra_jvm_args.clone();
@@ -1451,6 +1537,7 @@ impl CollectiveApp {
                     ram_mb,
                     gc: &gc,
                     include_worlds: dialog.include_worlds,
+                    appearance: &appearance,
                 };
                 match dialog.action {
                     ProfileTransfer::Clone => {
@@ -1547,7 +1634,8 @@ impl CollectiveApp {
         let ord = |t: Tab| match t {
             Tab::Install => 0_i32,
             Tab::Mods => 1_i32,
-            Tab::Settings => 2_i32,
+            Tab::Diagnostics => 2_i32,
+            Tab::Settings => 3_i32,
         };
         self.tab_slide_dir = if ord(next) > ord(self.tab) { 1.0 } else { -1.0 };
         self.tab_anim_start = Some(Instant::now());
@@ -1569,7 +1657,11 @@ impl CollectiveApp {
         } = opts;
         let edit_id = ui.make_persistent_id(id);
         let is_focused = enabled && ui.memory(|m| m.has_focus(edit_id));
-        let anim_dur = if self.reduce_motion { 0.0 } else { 0.14 };
+        let anim_dur = if self.reduce_motion {
+            0.0
+        } else {
+            0.14 / editor::speed(ui.ctx())
+        };
         let focus_t = ui
             .ctx()
             .animate_bool_with_time(edit_id.with("focus"), is_focused, anim_dur);

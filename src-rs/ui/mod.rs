@@ -36,7 +36,6 @@ const ICON_RETRY_AFTER: Duration = Duration::from_secs(30);
 const LAYOUT_GAP: f32 = 8.0;
 const SIDE_BUTTON_W: f32 = 80.0;
 const ROW_H: f32 = 38.0;
-const PRIMARY_H: f32 = 44.0;
 const SUBTAB_H: f32 = 32.0;
 
 const DEFAULT_PROFILE: &str = "Основной профиль";
@@ -96,6 +95,7 @@ struct TextFieldOpts<'a> {
 enum Tab {
     Install,
     Mods,
+    Diagnostics,
     Settings,
 }
 
@@ -107,6 +107,7 @@ enum ModsSubTab {
 
 #[derive(Clone, Copy)]
 enum LaunchStage {
+    Mods,
     Client,
     Java,
     Files,
@@ -115,6 +116,7 @@ enum LaunchStage {
 impl LaunchStage {
     fn label(self) -> &'static str {
         match self {
+            Self::Mods => "Проверяем моды…",
             Self::Client => "Проверяем клиент…",
             Self::Java => "Проверяем Java…",
             Self::Files => "Готовим игру…",
@@ -123,6 +125,7 @@ impl LaunchStage {
 }
 
 enum UiEvent {
+    Review(review::Dialog),
     OpenFailed(String),
     Status(String),
     /// Result of a native folder/file picker run off the UI thread.
@@ -134,6 +137,7 @@ enum UiEvent {
     GameSpawned,
     GameSetupFailed(String, ReportSource),
     RepairFinished(String),
+    ProfileEdited(Result<String, String>),
     ProfileArchiveSelected(Result<(PathBuf, String, String), String>),
     ProfileTransferFinished(Result<Option<(String, String)>, String>),
     GameExited(Result<(), String>, ReportSource),
@@ -241,12 +245,12 @@ impl EventTx {
     }
 }
 
-const APP_TITLE: &str = "collective loader";
+const APP_TITLE: &str = "Collective Loader";
 
 fn build_viewport(icon: &Option<egui::IconData>, custom_chrome: bool) -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)
-        .with_inner_size([420.0, 530.0])
+        .with_inner_size([1010.0, 692.0])
         .with_min_inner_size([360.0, 440.0])
         .with_resizable(true)
         .with_decorations(!custom_chrome)
@@ -261,10 +265,11 @@ pub fn run_gui(safe_mode: bool, smoke: bool) -> Result<(), String> {
     let icon = load_window_icon();
     let options = eframe::NativeOptions {
         viewport: build_viewport(&icon, !safe_mode),
+        vsync: true,
         ..Default::default()
     };
     let Err(err) = eframe::run_native(
-        "Collective",
+        APP_TITLE,
         options,
         Box::new(move |cc| Ok(Box::new(CollectiveApp::new(cc, !safe_mode, smoke)))),
     ) else {
@@ -319,91 +324,63 @@ fn load_window_icon() -> Option<egui::IconData> {
 
 fn install_ui_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let win_reg = format!("{win_dir}\\Fonts\\segoeui.ttf");
-    let win_bold = format!("{win_dir}\\Fonts\\segoeuib.ttf");
-    let regular_candidates = [
-        "/usr/share/fonts/inter/Inter.ttc",
-        "/usr/share/fonts/TTF/Inter-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        win_reg.as_str(),
-        "/System/Library/Fonts/SFNS.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-    ];
-    let bold_candidates = [
-        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/TTF/Inter-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        win_bold.as_str(),
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    ];
-
-    let mut has_regular = false;
-    for path in regular_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("ui_regular".to_owned(), egui::FontData::from_owned(bytes));
-            if let Some(vec) = fonts.families.get_mut(&FontFamily::Proportional) {
-                vec.insert(0, "ui_regular".to_owned());
-            }
-            has_regular = true;
-            break;
-        }
-    }
-
-    // Add NotoSans-Regular as secondary fallback for full Cyrillic coverage if Inter.ttc lacked a glyph.
-    if let Ok(noto_reg) = std::fs::read("/usr/share/fonts/noto/NotoSans-Regular.ttf") {
-        fonts.font_data.insert(
-            "noto_regular".to_owned(),
-            egui::FontData::from_owned(noto_reg),
-        );
-        if let Some(vec) = fonts.families.get_mut(&FontFamily::Proportional) {
-            let pos = if has_regular { 1 } else { 0 };
-            vec.insert(pos.min(vec.len()), "noto_regular".to_owned());
-        }
-    }
-
-    for (name, data) in [
+    for (name, bytes) in [
         (
-            "rubik_regular",
-            include_bytes!("../../ui/fonts/Rubik-Regular.ttf").as_slice(),
+            "inter",
+            include_bytes!("../../ui/fonts/Inter-latin-450.ttf").as_slice(),
         ),
         (
-            "rubik_semibold",
-            include_bytes!("../../ui/fonts/Rubik-SemiBold.ttf").as_slice(),
+            "inter_cyr",
+            include_bytes!("../../ui/fonts/Inter-cyrillic-450.ttf").as_slice(),
+        ),
+        (
+            "inter_bold",
+            include_bytes!("../../ui/fonts/Inter-latin-650.ttf").as_slice(),
+        ),
+        (
+            "inter_bold_cyr",
+            include_bytes!("../../ui/fonts/Inter-cyrillic-650.ttf").as_slice(),
+        ),
+        (
+            "lucide",
+            include_bytes!("../../ui/fonts/lucide.ttf").as_slice(),
         ),
     ] {
         fonts
             .font_data
-            .insert(name.to_owned(), egui::FontData::from_static(data));
+            .insert(name.into(), egui::FontData::from_static(bytes));
     }
-    if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
-        proportional.insert(0, "rubik_regular".to_owned());
-    }
-    let mut bold_list = vec!["rubik_semibold".to_owned()];
-    for path in bold_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("ui_bold".to_owned(), egui::FontData::from_owned(bytes));
-            bold_list.push("ui_bold".to_owned());
-            break;
-        }
-    }
-    if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
-        bold_list.extend(prop.iter().cloned());
-    }
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+    proportional.splice(..0, ["inter".into(), "inter_cyr".into()]);
+    let mut bold_list = vec!["inter_bold".into(), "inter_bold_cyr".into()];
+    bold_list.extend(proportional.iter().cloned());
     fonts
         .families
         .insert(FontFamily::Name("bold".into()), bold_list);
-
+    fonts
+        .families
+        .insert(FontFamily::Name("icons".into()), vec!["lucide".into()]);
     ctx.set_fonts(fonts);
+}
+
+fn glyph(ui: &egui::Ui, name: &str, rect: Rect, color: Color32) {
+    static ICONS: std::sync::OnceLock<HashMap<String, u32>> = std::sync::OnceLock::new();
+    let codes = ICONS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../ui/fonts/codepoints.json"))
+            .expect("Lucide codepoints")
+    });
+    if let Some(icon) = codes.get(name).and_then(|code| char::from_u32(*code)) {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            FontId::new(
+                rect.height().min(rect.width()),
+                FontFamily::Name("icons".into()),
+            ),
+            color,
+        );
+    }
 }
 
 fn bold_font(size: f32) -> FontId {
@@ -415,10 +392,19 @@ struct CollectiveApp {
     tx: EventTx,
     rx: Receiver<UiEvent>,
     props: Properties,
+    appearance: Properties,
+    manager: manager::Manager,
+    wallpaper: wallpaper::Wallpaper,
+    scene_state: scene::SceneState,
+    glass: glass::Glass,
+    startup: startup::Startup,
+    health: health::Health,
+    review: Option<review::Dialog>,
     palette: ThemePalette,
     theme_name: String,
 
     tab: Tab,
+    sheet: Option<desktop::Sheet>,
     prep_tasks: usize,
     launch_stage: Option<LaunchStage>,
     preparation: Option<Preparation>,
@@ -481,6 +467,7 @@ struct CollectiveApp {
     icon_inflight: HashSet<String>,
 
     // Settings tab
+    accounts: accounts_ui::AccountUi,
     username: String,
     java_mode_custom: bool,
     java_path: String,
@@ -508,17 +495,31 @@ struct CollectiveApp {
     shader_pulse: f32,
     last_activity_at: Instant,
     applied_palette: Option<ThemePalette>,
+    palette_fade: Option<(ThemePalette, ThemePalette, Instant)>,
     tab_anim_start: Option<Instant>,
     tab_slide_dir: f32,
 }
 
+mod accounts_ui;
 mod app;
 mod catalog;
+mod desktop;
+use desktop::Sheet;
+mod editor;
 mod frame;
+mod glass;
+mod health;
 mod hyprland;
+mod manager;
+mod motion;
+mod review;
+mod scene;
+mod startup;
 mod tab_install;
 mod tab_mods;
 mod tab_settings;
+mod wallpaper;
+mod weather;
 mod widgets;
 
 use hyprland::*;

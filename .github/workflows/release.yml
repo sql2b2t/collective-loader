@@ -59,28 +59,28 @@ jobs:
           cargo test --locked launch_smoke::offline_launch_smoke -- --ignored
           cargo build --release --locked
           if [[ "$RUNNER_OS" == Windows ]]; then
-            ./target/release/collective-launcher.exe --self-test
+            ./target/release/collective-loader.exe --self-test
           else
-            ./target/release/collective-launcher --self-test
+            ./target/release/collective-loader --self-test
           fi
       - name: Test Linux window and X11 fallback
         if: runner.os == 'Linux'
-        run: sh .github/scripts/linux-smoke.sh ./target/release/collective-launcher
+        run: sh .github/scripts/linux-smoke.sh ./target/release/collective-loader
       - name: Test macOS window
         if: runner.os == 'macOS'
         timeout-minutes: 2
-        run: ./target/release/collective-launcher --gui-smoke-test
+        run: ./target/release/collective-loader --gui-smoke-test
       - name: Package
         shell: bash
         run: |
           mkdir -p build/Collective
           cp README.md README.txt build/Collective/
           if [[ "$RUNNER_OS" == Windows ]]; then
-            cp target/release/collective-launcher.exe start.bat build/Collective/
+            cp target/release/collective-loader.exe start.bat build/Collective/
             (cd build && 7z a Collective-${{ matrix.platform }}.zip Collective)
           else
-            cp target/release/collective-launcher start.sh start.command build/Collective/
-            chmod +x build/Collective/collective-launcher build/Collective/start.sh build/Collective/start.command
+            cp target/release/collective-loader start.sh start.command build/Collective/
+            chmod +x build/Collective/collective-loader build/Collective/start.sh build/Collective/start.command
             tar -czf build/Collective-${{ matrix.platform }}.tar.gz -C build Collective
           fi
       - name: Build Windows installer
@@ -97,7 +97,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installer = Start-Process -FilePath "$PWD/build/Collective-Windows-x64-Setup.exe" -ArgumentList '/S' -Wait -PassThru
           if ($installer.ExitCode -ne 0) { exit $installer.ExitCode }
-          $installed = Join-Path $env:LOCALAPPDATA 'Programs/Collective Loader/collective-launcher.exe'
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs/Collective Loader/collective-loader.exe'
           if (!(Test-Path $installed)) { throw 'Installed executable missing' }
           $check = Start-Process -FilePath $installed -ArgumentList '--self-test' -Wait -PassThru
           if ($check.ExitCode -ne 0) { exit $check.ExitCode }

@@ -1,0 +1,99 @@
+--- a/src-rs/launcher.rs
++++ b/src-rs/launcher.rs
+@@ -3587,3 +3587,48 @@
+         }
+     }
+ }
++
++#[test]
++fn audit_damaged_current() {
++    let cache = std::env::temp_dir().join(unique_stamp());
++    fs::create_dir_all(&cache).unwrap();
++    let sha = "a".repeat(64);
++    let mc = "1.21.11";
++    let active = ClientVersion {
++        tag: "v1".into(),
++        sha256: sha.clone(),
++    };
++    fs::write(active.path(&cache).unwrap(), b"broken").unwrap();
++    assert!(active.validated_path(&cache, mc).is_none());
++    ClientCache {
++        active: Some(active),
++        previous: None,
++    }
++    .save(&client_cache_path(&cache, mc))
++    .unwrap();
++    let result = client_update_needed(
++        &cache,
++        mc,
++        &ReleaseClientAsset {
++            tag: "v1".into(),
++            sha256: sha,
++            name: String::new(),
++            url: String::new(),
++        },
++    );
++    fs::remove_dir_all(cache).unwrap();
++    assert!(result, "broken file counted as current");
++}
++#[test]
++fn audit_logs() {
++    let root = std::env::temp_dir().join(unique_stamp());
++    let logs = root.join("launcher-logs");
++    fs::create_dir_all(&logs).unwrap();
++    for i in 0..20 {
++        fs::write(logs.join(format!("{i}.log")), b"log").unwrap();
++    }
++    let _unused = new_game_log(&root);
++    let count = fs::read_dir(logs).unwrap().count();
++    fs::remove_dir_all(root).unwrap();
++    assert_eq!(count, 20);
++}
+--- a/src-rs/java.rs
++++ b/src-rs/java.rs
+@@ -761,3 +761,16 @@
+         assert_eq!(sanitize_file_name("архив.zip", "x"), "_____.zip");
+     }
+ }
++#[test]
++fn audit_java_parallel() {
++    let dir = std::env::temp_dir().join(crate::launcher::unique_stamp());
++    fs::create_dir_all(&dir).unwrap();
++    let a = dir.join("download-21-111-java.tar.gz");
++    let b = dir.join("download-25-222-java.tar.gz");
++    fs::write(&a, b"first").unwrap();
++    fs::write(&b, b"second").unwrap();
++    cleanup_runtime_leftovers(&dir, Some(&a));
++    let kept = b.exists();
++    fs::remove_dir_all(dir).unwrap();
++    assert!(kept, "second download deleted");
++}
+--- a/src-rs/profiles.rs
++++ b/src-rs/profiles.rs
+@@ -392,3 +392,26 @@
+         assert!(!valid_game_path("saves/Мир/level.dat", false));
+     }
+ }
++#[test]
++#[cfg(target_os = "linux")]
++fn audit_roundtrip() {
++    let temp = scratch(&std::env::temp_dir()).unwrap();
++    let root = &temp.0;
++    let mc = "1.21.11";
++    let cfg = root.join(mc).join("config");
++    fs::create_dir_all(&cfg).unwrap();
++    for name in ["A.txt", "a.txt"] {
++        fs::write(cfg.join(name), name).unwrap();
++    }
++    let src = ProfileSource {
++        root,
++        mc,
++        name: "",
++        ram_mb: 2048,
++        gc: "G1GC",
++        include_worlds: false,
++    };
++    let zip = root.join("out.zip");
++    export_profile(&src, &zip).unwrap();
++    import_profile(root, &zip, mc, "Copy").unwrap();
++}

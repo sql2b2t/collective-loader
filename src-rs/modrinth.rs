@@ -488,11 +488,8 @@ where
         let url = chosen["url"].as_str().unwrap_or("").to_string();
         let title = ver["name"].as_str().unwrap_or(&filename).to_string();
 
-        let single_component =
-            Path::new(&filename).file_name().and_then(|s| s.to_str()) == Some(filename.as_str());
-        if !filename.to_lowercase().ends_with(".jar")
-            || !single_component
-            || filename.contains('\\')
+        if !filename.to_ascii_lowercase().ends_with(".jar")
+            || !crate::snapshots::safe_name(&filename)
             || !sha512_re().is_match(&sha)
             || !url.starts_with("https://")
         {
@@ -540,7 +537,7 @@ where
         return Err("Некорректный ID версии Modrinth".into());
     }
     if kind == ContentKind::Mod {
-        return install_mod(project, mc, root, None, preferred, report).await;
+        return install_mod(project, mc, root, None, preferred, true, report).await;
     }
     if find_target(mc).is_none() {
         return Err(format!("Неподдерживаемая версия Minecraft: {mc}"));
@@ -1021,6 +1018,17 @@ pub async fn apply_mod_update<F>(prepared: &PreparedModUpdate, report: F) -> Res
 where
     F: FnMut(&str) + Send,
 {
+    apply_mod_update_batch_item(prepared, true, report).await
+}
+
+pub async fn apply_mod_update_batch_item<F>(
+    prepared: &PreparedModUpdate,
+    create_snapshot: bool,
+    report: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) + Send,
+{
     let update = &prepared.update;
     install_mod(
         &update.project,
@@ -1028,6 +1036,7 @@ where
         &update.root,
         Some(prepared),
         None,
+        create_snapshot,
         report,
     )
     .await
@@ -1071,7 +1080,7 @@ pub async fn versions(
     mc: &str,
 ) -> Result<Vec<(String, String)>, String> {
     if !id_re().is_match(project) || find_target(mc).is_none() {
-        return Err("Неверный проект или версия игры".into());
+        return Err("Неверный проект или версия клиента".into());
     }
     let data = project_versions(&modrinth_http()?, kind, project, mc).await?;
     parse_versions(data, kind, project, mc)
@@ -1125,7 +1134,7 @@ pub async fn install<F>(project: &str, mc: &str, root: &Path, report: F) -> Resu
 where
     F: FnMut(&str) + Send,
 {
-    install_mod(project, mc, root, None, None, report).await
+    install_mod(project, mc, root, None, None, true, report).await
 }
 
 async fn plan_mod_files<F>(
@@ -1183,6 +1192,7 @@ async fn install_mod<F>(
     root: &Path,
     prepared: Option<&PreparedModUpdate>,
     preferred: Option<&str>,
+    create_snapshot: bool,
     mut report: F,
 ) -> Result<(), String>
 where
@@ -1212,6 +1222,7 @@ where
     // so concurrent installations cannot collide or delete each other's staging directories.
     with_install_lock_async(root, || async {
         RunningGameGuard::ensure_not_running(root, mc)?;
+        crate::snapshots::recover_locked(root, mc)?;
         fs::create_dir_all(&mods_dir)
             .map_err(|e| format!("Не удалось создать папку mods: {e}"))?;
 
@@ -1399,6 +1410,12 @@ where
             return Ok(());
         }
 
+        if create_snapshot {
+            let snapshot_root = root.to_path_buf();
+            let snapshot_mc = mc.to_owned();
+            tokio::task::spawn_blocking(move || crate::snapshots::capture_locked(&snapshot_root, &snapshot_mc, "Перед установкой или обновлением мода"))
+                .await.map_err(|e| format!("Ошибка создания точки восстановления: {e}"))??;
+        }
         let backup = if let (Some((old_path, hash)), Some(update)) = (replacement, update) {
             let old_name = old_path.file_name().and_then(|name| name.to_str())
                 .ok_or("Некорректное имя исходного мода")?;
@@ -1898,7 +1915,29 @@ fn check_installed_mod_mutation(root: &Path, item: &InstalledMod) -> Result<(), 
     Ok(())
 }
 
+fn mod_version<'a>(root: &Path, item: &'a InstalledMod) -> Result<Option<&'a str>, String> {
+    let folder = item.path.parent().ok_or("Некорректный путь файла")?;
+    if folder.file_name().and_then(|n| n.to_str()) != Some("mods") {
+        return Ok(None);
+    }
+    let mc = folder
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .ok_or("Не удалось определить версию")?;
+    if folder != root.join(mc).join("mods")
+        || item.path.file_name().and_then(|n| n.to_str()) != Some(&item.filename)
+    {
+        return Err("Файл находится вне профиля".into());
+    }
+    Ok(Some(mc))
+}
+
 pub fn toggle_installed_mod(root: &Path, item: &InstalledMod) -> Result<bool, String> {
+    if let Some(mc) = mod_version(root, item)? {
+        return crate::library::toggle_group(root, mc, std::slice::from_ref(item))
+            .map(|_| !item.enabled);
+    }
     with_install_lock(root, || {
         check_installed_mod_mutation(root, item)?;
         let new_name = if item.enabled {
@@ -1918,7 +1957,7 @@ pub fn toggle_installed_mod(root: &Path, item: &InstalledMod) -> Result<bool, St
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn delete_installed_mod(root: &Path, item: &InstalledMod) -> Result<(), String> {
-    delete_installed_mod_with_shared(root, root, item)
+    delete_installed_mod_with_shared(root, root, item).map(|_| ())
 }
 
 /// Like [`delete_installed_mod`], but `shared_root` is the install root that holds
@@ -1927,13 +1966,31 @@ pub fn delete_installed_mod_with_shared(
     root: &Path,
     shared_root: &Path,
     item: &InstalledMod,
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     with_install_lock(root, || {
         check_installed_mod_mutation(root, item)?;
-        if !item.path.is_file() {
-            return Ok(());
+        if let Some(mc) = mod_version(root, item)? {
+            crate::snapshots::recover_locked(root, mc)?;
+            let current = list_installed_content(root, mc, ContentKind::Mod)?;
+            if !current.iter().any(|m| m.path == item.path && !m.managed)
+                || !fs::symlink_metadata(&item.path).is_ok_and(|m| m.is_file())
+            {
+                return Err("Список модов изменился. Обнови его.".into());
+            }
+            // Conflicts cannot be restored by a normal snapshot. Keep the original separately.
+            if crate::snapshots::excluded_mod(&item.filename, &item.path) {
+                let backups = root.join(mc).join("removed-mods");
+                fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
+                let dir = backups.join(crate::launcher::unique_stamp());
+                fs::create_dir(&dir).map_err(|e| e.to_string())?;
+                let dest = dir.join(item.path.file_name().ok_or("Недопустимое имя файла")?);
+                fs::rename(&item.path, &dest).map_err(|e| e.to_string())?;
+                return Ok(Some(dest));
+            }
+            crate::snapshots::capture_locked(root, mc, "Перед удалением мода")?;
+        } else if !item.path.is_file() {
+            return Ok(None);
         }
-
         // Keep a per-profile exclusion so shared packs cannot be restored after deletion.
         let folder = item.path.parent().ok_or("Некорректный путь файла")?;
         let mut new_marker = None;
@@ -1977,7 +2034,7 @@ pub fn delete_installed_mod_with_shared(
             }
             return Err(format!("Не удалось удалить {}: {e}", item.filename));
         }
-        Ok(())
+        Ok(None)
     })
 }
 

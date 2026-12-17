@@ -14,7 +14,7 @@ RequestExecutionLevel user
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\collective-launcher.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\collective-loader.exe"
 !define MUI_FINISHPAGE_SHOWREADME ""
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "Создать ярлык на рабочем столе"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
@@ -24,15 +24,19 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "Russian"
 !insertmacro MUI_LANGUAGE "English"
 Function CreateDesktopShortcut
-  CreateShortcut "$DESKTOP\Collective Loader.lnk" "$INSTDIR\collective-launcher.exe"
+  CreateShortcut "$DESKTOP\Collective Loader.lnk" "$INSTDIR\collective-loader.exe"
 FunctionEnd
 Section "Install"
   SetOutPath "$INSTDIR"
-  File "target\release\collective-launcher.exe"
+  File "target\release\collective-loader.exe"
   File "README.txt"
+  ReadRegStr $0 HKCU "Software\CollectiveLoader" "InstallDir"
+  ${If} $0 == $INSTDIR
+    Delete "$INSTDIR\collective-launcher.exe"
+  ${EndIf}
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\Collective Loader"
-  CreateShortcut "$SMPROGRAMS\Collective Loader\Collective Loader.lnk" "$INSTDIR\collective-launcher.exe"
+  CreateShortcut "$SMPROGRAMS\Collective Loader\Collective Loader.lnk" "$INSTDIR\collective-loader.exe"
   CreateShortcut "$SMPROGRAMS\Collective Loader\Удалить.lnk" "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\CollectiveLoader" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CollectiveLoader" "DisplayName" "Collective Loader"
@@ -42,7 +46,7 @@ Section "Install"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CollectiveLoader" "NoRepair" 1
 SectionEnd
 Section "Uninstall"
-  Delete "$INSTDIR\collective-launcher.exe"
+  Delete "$INSTDIR\collective-loader.exe"
   Delete "$INSTDIR\README.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

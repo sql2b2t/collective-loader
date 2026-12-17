@@ -6,6 +6,6 @@ apk add --no-cache build-base pkgconf xvfb mesa-dri-gallium mesa-gl mesa-egl \
 export RUSTFLAGS="-C target-feature=-crt-static"
 cargo build --locked --release --target x86_64-unknown-linux-musl
 mkdir -p build/Collective
-cp target/x86_64-unknown-linux-musl/release/collective-launcher start.sh README.txt build/Collective/
+cp target/x86_64-unknown-linux-musl/release/collective-loader start.sh README.txt build/Collective/
 sh .github/scripts/linux-smoke.sh ./build/Collective/start.sh
 tar -czf build/Collective-Alpine-x64.tar.gz -C build Collective

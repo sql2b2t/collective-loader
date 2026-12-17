@@ -2,12 +2,12 @@
 set -eu
 CDPATH= cd -- "$(dirname -- "$0")" || exit 1
 
-if [ -x ./collective-launcher ]; then
-  exec ./collective-launcher "$@"
-fi
-if [ -x ./target/release/collective-launcher ]; then
-  exec ./target/release/collective-launcher "$@"
+if [ -x ./target/release/collective-loader ]; then
+  exec ./target/release/collective-loader "$@"
 fi
 
-printf 'Бинарник collective-launcher не найден. Собери проект командой: cargo build --release\n' >&2
+if [ -x ./collective-loader ]; then
+  exec ./collective-loader "$@"
+fi
+printf 'Бинарник collective-loader не найден. Собери проект командой: cargo build --release\n' >&2
 exit 1

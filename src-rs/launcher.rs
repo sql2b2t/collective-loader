@@ -31,6 +31,7 @@ pub struct LaunchConfig<'a> {
     pub root: &'a Path,
     pub resources_root: &'a Path,
     pub user: &'a str,
+    pub ely: Option<&'a crate::accounts::Session>,
     pub java_path: &'a Path,
     pub client_jar: &'a Path,
     pub ram_mb: u32,
@@ -2539,6 +2540,9 @@ where
     };
     let launch = options.preparation.wait(with_install_lock_async(root, || async {
         let (running_guard, already_running) = RunningGameGuard::acquire_shared(root, target.mc)?;
+        if !already_running {
+            crate::snapshots::recover_locked(root, target.mc)?;
+        }
         if options.repair && already_running {
             return Err("Закрой Minecraft в этом профиле перед восстановлением".into());
         }
@@ -2668,7 +2672,8 @@ where
             }
         }
 
-        let computed_uuid = java_name_uuid(&format!("OfflinePlayer:{user}"));
+        let computed_uuid = cfg.ely.map(|s| s.uuid.clone())
+            .unwrap_or_else(|| java_name_uuid(&format!("OfflinePlayer:{user}")));
 
         let sep = if cfg!(windows) { ";" } else { ":" };
         let abs_game = java_visible_path(&game_dir);
@@ -2703,13 +2708,13 @@ where
         replacements.insert("assets_index_name", aid.clone());
         replacements.insert("auth_uuid", computed_uuid);
         replacements.insert("auth_access_token", "0".to_string());
-        replacements.insert("user_type", "legacy".to_string());
+        replacements.insert("user_type", if cfg.ely.is_some() { "mojang" } else { "legacy" }.to_string());
         replacements.insert("version_type", "release".to_string());
         replacements.insert(
             "natives_directory",
             abs_natives.to_string_lossy().to_string(),
         );
-        replacements.insert("launcher_name", "CollectiveLauncher".to_string());
+        replacements.insert("launcher_name", "CollectiveLoader".to_string());
         replacements.insert("launcher_version", "1.0".to_string());
         replacements.insert("classpath", cp_joined);
         replacements.insert("classpath_separator", sep.to_string());
@@ -2736,6 +2741,15 @@ where
             java_arch,
         );
         let mut argv: Vec<String> = Vec::new();
+        if cfg.ely.is_some() {
+            let agent = libs_dir.join("org/to2mbn/authlibinjector/1.2.8/authlib-injector-1.2.8.jar");
+            log("Проверка библиотеки Ely.by");
+            fetch_file_checked(&http,
+                "https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.8/authlib-injector-1.2.8.jar",
+                &agent, "", "9c7f4343e6c82034958ffb48c14a2cb0c85928be7283103ce17da00c6d5a7b10",
+                FilePolicy { offline: options.offline, recheck: true, size: None }, |_, _| {}).await?;
+            argv.push(format!("-javaagent:{}=ely.by",launch_path(&agent).display()));
+        }
         let clamped_ram = ram_mb.clamp(1024, 65536);
         argv.push(format!("-Xmx{clamped_ram}M"));
         let preset_flags = gc_preset_flags(gc_preset);
@@ -2783,6 +2797,7 @@ where
             .as_str()
             .ok_or("В профиле Fabric нет mainClass")?;
         argv.push(main_class.to_string());
+        let game_start = argv.len();
         for a in collect_args(version["arguments"]["game"].as_array(), sys_ver, sys_os, java_arch) {
             argv.push(expand(&a)?);
         }
@@ -2800,6 +2815,14 @@ where
         }
 
         log(&format!("Запуск Minecraft; журнал: {}", log_path.display()));
+        // Keep the online credential out of the Java argument file.
+        if let Some(session) = cfg.ely {
+            if !session.valid() { return Err("Сессия Ely.by истекла. Войди снова.".into()); }
+            let index = argv[game_start..].windows(2)
+                .position(|pair| pair[0] == "--accessToken" && pair[1] == "0")
+                .ok_or("Версия клиента не поддерживает вход Ely.by")? + game_start;
+            argv.drain(index..index + 2);
+        }
         let passing = if cfg!(windows) {
             choose_windows_arg_passing(&java_path.to_string_lossy(), &argv)
         } else {
@@ -2842,6 +2865,9 @@ where
             }
         };
 
+        if let Some(session) = cfg.ely {
+            child_cmd.arg("--accessToken").arg(&session.token);
+        }
         let log_out = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -2881,6 +2907,7 @@ where
         return Ok(LaunchOutcome::Repaired(summary));
     };
     let pid = child.id();
+    let session_clock = std::time::Instant::now();
     on_game_started();
     let status = tokio::task::spawn_blocking(move || {
         let _arg_file_guard = arg_file_guard;
@@ -2889,6 +2916,22 @@ where
     .await
     .map_err(|e| format!("Ошибка ожидания процесса: {e}"))?
     .map_err(|e| format!("Ошибка процесса Minecraft: {e}"))?;
+    let session = crate::profiles::PlaySession {
+        start: launch_started
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        seconds: session_clock.elapsed().as_secs(),
+        success: status.success(),
+    };
+    let history_dir = game_dir.clone();
+    if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+        crate::profiles::PlayHistory::record(&history_dir, session)
+    })
+    .await
+    {
+        log(&format!("Не удалось сохранить историю запуска: {err}"));
+    }
     // Keep the running lock until this launch's archive has been handled.
     if let Some(jsa) = used_archive.filter(|_| !status.success()) {
         let _ = fs::remove_file(jsa);

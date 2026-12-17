@@ -16,6 +16,8 @@ pub struct BackdropShader {
     u_mouse: Option<glow::UniformLocation>,
     u_pulse: Option<glow::UniformLocation>,
     u_radius: Option<glow::UniformLocation>,
+    u_scene: Option<glow::UniformLocation>,
+    u_scene_uv: Option<glow::UniformLocation>,
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +33,32 @@ pub struct ShaderUniforms {
     pub radius: f32,
 }
 
+// One static buffer contains two triangle strips. Repeating the end and
+// start vertices between rows joins them without drawing a connecting face.
+const BACKDROP: (usize, usize) = (32, 20);
+const LANDSCAPE: (usize, usize) = (96, 64);
+fn grid_len((cols, rows): (usize, usize)) -> i32 {
+    (2 * (cols + 1) * rows + 2 * (rows - 1)) as i32
+}
+fn append_grid(vertices: &mut Vec<[f32; 2]>, (cols, rows): (usize, usize)) {
+    let point = |x: usize, y: usize| {
+        [
+            2. * x as f32 / cols as f32 - 1.,
+            2. * y as f32 / rows as f32 - 1.,
+        ]
+    };
+    for y in 0..rows {
+        if y > 0 {
+            vertices.push(point(cols, y - 1));
+            vertices.push(point(0, y + 1));
+        }
+        for x in 0..=cols {
+            vertices.push(point(x, y + 1));
+            vertices.push(point(x, y));
+        }
+    }
+}
+
 impl BackdropShader {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         let version = ShaderVersion::get(gl);
@@ -42,120 +70,28 @@ impl BackdropShader {
             ""
         };
 
-        let vert_src = if is_new {
-            format!(
-                "{decl}{precision}\
-                 in vec2 a_pos;\n\
-                 out vec2 v_uv;\n\
-                 void main() {{\n\
-                     v_uv = a_pos * 0.5 + 0.5;\n\
-                     v_uv.y = 1.0 - v_uv.y;\n\
-                     gl_Position = vec4(a_pos, 0.0, 1.0);\n\
-                 }}\n"
+        let (attr, output, input, frag_output) = if is_new {
+            (
+                "in",
+                "out",
+                "in",
+                "out vec4 f_color;\n#define OUTPUT_COLOR f_color\n",
             )
         } else {
-            format!(
-                "{decl}{precision}\
-                 attribute vec2 a_pos;\n\
-                 varying vec2 v_uv;\n\
-                 void main() {{\n\
-                     v_uv = a_pos * 0.5 + 0.5;\n\
-                     v_uv.y = 1.0 - v_uv.y;\n\
-                     gl_Position = vec4(a_pos, 0.0, 1.0);\n\
-                 }}\n"
+            (
+                "attribute",
+                "varying",
+                "varying",
+                "#define OUTPUT_COLOR gl_FragColor\n",
             )
         };
-
-        let frag_in = if is_new { "in" } else { "varying" };
-        let frag_out_decl = if is_new { "out vec4 f_color;\n" } else { "" };
-        let frag_out_var = if is_new { "f_color" } else { "gl_FragColor" };
-
+        let vert_src = format!(
+            "{decl}{precision}{attr} vec2 a_pos;\n{output} vec2 v_uv;\n{output} vec4 v_color;\n{}",
+            include_str!("shader/backdrop.vert")
+        );
         let frag_src = format!(
-            "{decl}{precision}\
-             {frag_in} vec2 v_uv;\n\
-             {frag_out_decl}\
-             uniform vec2 u_res;\n\
-             uniform float u_time;\n\
-             uniform vec3 u_bg;\n\
-             uniform vec3 u_surface;\n\
-             uniform vec3 u_accent;\n\
-             uniform vec2 u_mouse;\n\
-             uniform float u_pulse;\n\
-             uniform float u_radius;\n\
-             \n\
-             float hash12(vec2 p) {{\n\
-                 vec3 p3 = fract(vec3(p.xyx) * 0.1031);\n\
-                 p3 += dot(p3, p3.yzx + 33.33);\n\
-                 return fract((p3.x + p3.y) * p3.z);\n\
-             }}\n\
-             \n\
-             float valueNoise(vec2 p) {{\n\
-                 vec2 i = floor(p);\n\
-                 vec2 f = fract(p);\n\
-                 vec2 u = f * f * (3.0 - 2.0 * f);\n\
-                 float a = hash12(i);\n\
-                 float b = hash12(i + vec2(1.0, 0.0));\n\
-                 float c = hash12(i + vec2(0.0, 1.0));\n\
-                 float d = hash12(i + vec2(1.0, 1.0));\n\
-                 return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);\n\
-             }}\n\
-             \n\
-             float fbm(vec2 p) {{\n\
-                 float v = 0.0;\n\
-                 float a = 0.5;\n\
-                 mat2 rot = mat2(0.8, -0.6, 0.6, 0.8);\n\
-                 for (int i = 0; i < 4; i++) {{\n\
-                     v += a * valueNoise(p);\n\
-                     p = rot * p * 2.02;\n\
-                     a *= 0.5;\n\
-                 }}\n\
-                 return v;\n\
-             }}\n\
-             \n\
-             float sdRoundedBox(vec2 p, vec2 b, float r) {{\n\
-                 vec2 q = abs(p) - b + r;\n\
-                 return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n\
-             }}\n\
-             \n\
-             void main() {{\n\
-                 vec2 px = v_uv * u_res;\n\
-                 vec2 half_res = u_res * 0.5;\n\
-                 float dist = sdRoundedBox(px - half_res, half_res, u_radius);\n\
-                 float alpha = 1.0 - smoothstep(-0.75, 0.75, dist);\n\
-                 if (alpha <= 0.001) {{\n\
-                     {frag_out_var} = vec4(0.0);\n\
-                     return;\n\
-                 }}\n\
-                 \n\
-                 float t = u_time * 0.22;\n\
-                 vec2 aspect_uv = (v_uv - 0.5) * vec2(u_res.x / max(u_res.y, 1.0), 1.0);\n\
-                 \n\
-                 // Subtle drifting aurora/silk waves\n\
-                 float n1 = fbm(aspect_uv * 2.6 + vec2(t * 0.45, -t * 0.30));\n\
-                 float n2 = fbm(aspect_uv * 3.8 - vec2(t * 0.25, t * 0.40) + n1 * 0.8);\n\
-                 float ribbon = smoothstep(0.32, 0.82, n2);\n\
-                 \n\
-                 // Soft ambient glow behind the top hero emblem\n\
-                 float hero_dist = length((v_uv - vec2(0.5, 0.145)) * vec2(1.0, 1.35));\n\
-                 float hero_glow = exp(-hero_dist * 5.2) * (0.20 + 0.14 * u_pulse);\n\
-                 \n\
-                 // Subtle cursor-following sheen\n\
-                 float m_dist = length((v_uv - u_mouse) * vec2(1.0, u_res.y / max(u_res.x, 1.0)));\n\
-                 float mouse_glow = exp(-m_dist * 4.5) * (0.05 + 0.08 * u_pulse);\n\
-                 \n\
-                 vec3 col = u_bg;\n\
-                 col = mix(col, u_surface, ribbon * 0.42);\n\
-                 col = mix(col, u_accent, ribbon * (0.065 + 0.05 * u_pulse) + hero_glow + mouse_glow);\n\
-                 \n\
-                 // Gentle edge vignette & dithering to prevent 8-bit banding\n\
-                 float vig = smoothstep(0.0, 18.0, -dist);\n\
-                 col *= mix(0.92, 1.0, vig);\n\
-                 col += (hash12(px + fract(u_time) * 17.0) - 0.5) / 255.0;\n\
-                 col = clamp(col, 0.0, 1.0);\n\
-                 \n\
-                 // Output premultiplied alpha for clean transparent corners\n\
-                 {frag_out_var} = vec4(col * alpha, alpha);\n\
-             }}\n"
+            "{decl}{precision}{input} vec2 v_uv;\n{input} vec4 v_color;\n{frag_output}{}",
+            include_str!("shader/backdrop.frag")
         );
 
         unsafe {
@@ -165,12 +101,13 @@ impl BackdropShader {
                 .map_err(|e| format!("VAO error: {e}"))?;
             let vbo = gl.create_buffer().map_err(|e| format!("VBO error: {e}"))?;
 
-            let vertices: [f32; 12] = [
-                -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
-            ];
+            let mut vertices =
+                Vec::with_capacity((grid_len(BACKDROP) + grid_len(LANDSCAPE)) as usize);
+            append_grid(&mut vertices, BACKDROP);
+            append_grid(&mut vertices, LANDSCAPE);
             let byte_slice: &[u8] = std::slice::from_raw_parts(
                 vertices.as_ptr() as *const u8,
-                std::mem::size_of_val(&vertices),
+                std::mem::size_of_val(vertices.as_slice()),
             );
 
             gl.bind_vertex_array(Some(vao));
@@ -192,6 +129,8 @@ impl BackdropShader {
             let u_mouse = gl.get_uniform_location(program, "u_mouse");
             let u_pulse = gl.get_uniform_location(program, "u_pulse");
             let u_radius = gl.get_uniform_location(program, "u_radius");
+            let u_scene = gl.get_uniform_location(program, "u_scene");
+            let u_scene_uv = gl.get_uniform_location(program, "u_scene_uv");
 
             Ok(Self {
                 program,
@@ -205,11 +144,17 @@ impl BackdropShader {
                 u_mouse,
                 u_pulse,
                 u_radius,
+                u_scene,
+                u_scene_uv,
             })
         }
     }
 
     pub fn paint(&self, gl: &glow::Context, u: &ShaderUniforms) {
+        self.paint_internal(gl, u, None);
+    }
+
+    fn paint_internal(&self, gl: &glow::Context, u: &ShaderUniforms, scene: Option<SceneUniforms>) {
         unsafe {
             gl.use_program(Some(self.program));
             gl.disable(glow::DEPTH_TEST);
@@ -241,8 +186,20 @@ impl BackdropShader {
                 gl.uniform_1_f32(Some(loc), u.radius);
             }
 
+            if let Some(loc) = &self.u_scene {
+                let (mode, amount) = scene.map_or((0.0, 0.0), |s| (s.mode, s.amount));
+                gl.uniform_2_f32(Some(loc), mode, amount);
+            }
+            if let (Some(loc), Some(s)) = (&self.u_scene_uv, scene) {
+                gl.uniform_4_f32(Some(loc), s.uv[0], s.uv[1], s.uv[2], s.uv[3]);
+            }
             gl.bind_vertex_array(Some(self.vao));
-            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            let (first, count) = if scene.is_some() {
+                (grid_len(BACKDROP), grid_len(LANDSCAPE))
+            } else {
+                (0, grid_len(BACKDROP))
+            };
+            gl.draw_arrays(glow::TRIANGLE_STRIP, first, count);
             gl.bind_vertex_array(None);
             gl.use_program(None);
         }
@@ -314,5 +271,56 @@ pub fn make_paint_callback(
                 }
             }
         })),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SceneUniforms {
+    pub mode: f32,
+    pub amount: f32,
+    pub uv: [f32; 4],
+}
+
+pub fn make_scene_callback(
+    rect: eframe::egui::Rect,
+    shader: std::sync::Arc<std::sync::Mutex<Option<BackdropShader>>>,
+    uniforms: ShaderUniforms,
+    scene: SceneUniforms,
+) -> eframe::egui::PaintCallback {
+    eframe::egui::PaintCallback {
+        rect,
+        callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+            if let Ok(guard) = shader.lock() {
+                if let Some(ref s) = *guard {
+                    s.paint_internal(painter.gl(), &uniforms, Some(scene));
+                }
+            }
+        })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_cover_the_viewport_once_without_row_seams() {
+        for grid @ (cols, rows) in [BACKDROP, LANDSCAPE] {
+            let mut vertices = Vec::new();
+            append_grid(&mut vertices, grid);
+            assert_eq!(vertices.len(), grid_len(grid) as usize);
+            let mut area = 0_f64;
+            let mut faces = 0;
+            for triangle in vertices.windows(3) {
+                let [a, b, c] = triangle else { unreachable!() };
+                let twice = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+                if twice != 0. {
+                    faces += 1;
+                    area += f64::from(twice.abs()) * 0.5;
+                }
+            }
+            assert_eq!(faces, 2 * cols * rows);
+            assert!((area - 4.).abs() < 0.00001);
+        }
     }
 }

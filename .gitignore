@@ -1,14 +1,17 @@
 target/
-collective-launcher
-collective-launcher.exe
-collective-launcher.new
-collective-launcher.new.exe
+# Legacy local builds
+/collective-launcher
+/collective-launcher.exe
+collective-loader
+collective-loader.exe
+collective-loader.new
+collective-loader.new.exe
 launcher*.jar
 build/
 prototype/
 *.patch
 *.log
 .DS_Store
-# Downloaded client JARs (place them in client-jars/ next to the binary or ~/.collective-launcher)
+# Downloaded client JARs (place them in client-jars/ next to the binary or ~/.collective-loader)
 client-jars/*.jar
 .zwork/

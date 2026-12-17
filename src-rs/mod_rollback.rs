@@ -123,6 +123,7 @@ pub fn rollback(root: &Path, mc: &str) -> Result<(), String> {
     with_install_lock(root, || {
         RunningGameGuard::ensure_not_running(root, mc)?;
         let backup = latest(root, mc).ok_or("Нет сохранённого обновления для отката")?;
+        crate::snapshots::capture_locked(root, mc, "Перед откатом обновления")?;
         restore(&backup, &root.join(mc).join("mods"))
     })
 }

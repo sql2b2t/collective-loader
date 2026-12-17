@@ -4,7 +4,7 @@ platform=$1
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
 app="build/root/Applications/Collective Loader.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" build/icon.iconset
-cp target/release/collective-launcher "$app/Contents/MacOS/collective-launcher"
+cp target/release/collective-loader "$app/Contents/MacOS/collective-loader"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" ui/icon.png --out "build/icon.iconset/icon_${size}x${size}.png" >/dev/null
   doubled=$((size * 2))
@@ -18,7 +18,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleName</key><string>Collective Loader</string>
 <key>CFBundleDisplayName</key><string>Collective Loader</string>
 <key>CFBundleIdentifier</key><string>com.collectiveloader.launcher</string>
-<key>CFBundleExecutable</key><string>collective-launcher</string>
+<key>CFBundleExecutable</key><string>collective-loader</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>$version</string>
@@ -27,8 +27,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-"$app/Contents/MacOS/collective-launcher" --self-test
-"$app/Contents/MacOS/collective-launcher" --gui-smoke-test
+"$app/Contents/MacOS/collective-loader" --self-test
+"$app/Contents/MacOS/collective-loader" --gui-smoke-test
 pkgbuild --root build/root --identifier com.collectiveloader.launcher --version "$version" --install-location / build/app.pkg
 mkdir -p build/shortcut-scripts build/empty
 cat > build/shortcut-scripts/postinstall <<'SCRIPT'
